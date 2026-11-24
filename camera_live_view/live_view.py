@@ -1836,6 +1836,7 @@ class LiveView(QtWidgets.QMainWindow):
         if current in [r["name"] for r in self._refs]:
             self.ref_list.setCurrentText(current)
         self.ref_list.blockSignals(False)
+        self.stability_panel.set_references(self._refs)   # its "Plot relative to" menu; redrawn in these units
 
     # ---------- dead pixels ----------
 

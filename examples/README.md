@@ -115,8 +115,11 @@ when several are plugged in. A snapshot takes ~0.3 s (the camera is armed for ea
 - Live view "Measurements" dock, **position stability**: how far, and on what timescale,
   does the spot drift? Choose the interval ("Average over", e.g. 30 s; 0 = every fit),
   start and leave it running: the Gaussian fits (up to 10 / s) of each interval are
-  averaged into one point, plotted live as x and y minus their first value against the
-  time since the start (s, min or h as it grows; units of the fit menu). "Stop and save"
+  averaged into one point. Two live plots, x above y, against the time since the start
+  (s, min or h as it grows): the centre as in the fit readout (units and origin of the fit
+  menu), or, with "Plot relative to" set to one of the reference points, its distance from
+  that point. Each plot is centred on its own mean and both span the same range, so the
+  direction that drifts more is the one whose curve wanders further. "Stop and save"
   ends it. Each point is written as it comes to `<folder>/<name>_<time>/stability.csv`:
   mean time and centre, the centre's standard deviation and number of fits in the
   interval, mean 1/e² radii and peak (sensor px). `scan.json` has the camera settings,

@@ -5,9 +5,12 @@ on what timescale, does the spot drift?
 Choose the interval, start, and the 2D Gaussian fits of the viewer (up to 10
 a second) are averaged over each interval: one logged point per interval, the
 mean centre with its standard deviation and the number of fits (interval 0:
-every fit is a point). The live plot shows x and y of the points minus the
-first one against the time since the start, in the units of the fit menu (px
-or µm on the sensor). Leave it running as long as the drift needs; Stop saves.
+every fit is a point). Two live plots, x above y, against the time since the
+start: the centre in the units and origin of the fit menu (the numbers of the
+fit readout), or its distance from a reference point chosen in "Plot relative
+to". Each plot is centred on its own mean and both span the same range, so
+the direction that drifts more is the one whose curve wanders further. Leave
+it running as long as the drift needs; Stop saves.
 
 Folder (as the power-meter scan): <folder>/<name>_<YYYY_MM_DD-HH_MM_SS>/ with
 stability.csv, a row per point written as it comes (a crash loses at most
@@ -18,14 +21,17 @@ peak_counts (mean fitted peak), in sensor pixels with the top-left pixel at 0;
 scan.json with the interval, the camera, its settings and the start time
 (started_unix_s puts t_s on the clock), and once stopped the duration and the
 mean, standard deviation, range and drift (last - first) of the points' x and
-y; stability.png, x and y against time.
+y (and the reference point if one was plotted); stability.png, as the live
+plots, in sensor px.
 
     meta, rows = load_stability(folder)       # rows["t_s"], rows["x_px"], ...
 
 LiveView builds the panel, passes it every successful fit (on_fit(), sensor
-pixels) and calls shutdown() when it closes. From the viewer it uses: cam
-(exposure_us, gain_db), data_root, _settings, _aoi, _raw_last, _region(),
-fit_on, fit_units, fit_window and fit_in_region.
+pixels), its reference points whenever they or the fit menu's units / origin
+change (set_references()), and calls shutdown() when it closes. From the
+viewer it uses: cam (exposure_us, gain_db), data_root, _settings, _aoi,
+_raw_last, _region(), _in_fit_frame(), fit_on, fit_units, fit_window and
+fit_in_region.
 """
 
 import csv
@@ -50,16 +56,28 @@ def time_unit(span_s: float) -> tuple[float, str]:
     return (60.0, "min") if span_s < 7200 else (3600.0, "h")
 
 
-def stability_figure(rows, title: str = "") -> Figure:
-    """x and y of the logged centres against the time since the start (sensor px), one panel each."""
+def half_span(arrays, minimum: float) -> float:
+    """Half the y range shared by the plots: the largest distance of a point from the mean of its own curve,
+    plus 10 %, and at least `minimum`."""
+    return max([minimum] + [1.1 * float(np.max(np.abs(v - v.mean()))) for v in arrays if len(v)])
+
+
+def stability_figure(rows, title: str = "", ref: dict | None = None) -> Figure:
+    """x and y of the logged centres (sensor px, or minus the reference point dict(name, x, y)) against the time
+    since the start: one panel each, centred on its mean, both spanning the same range."""
     t = np.asarray(rows["t_s"], float)
+    values = {key: np.asarray(rows[f"{key}_px"], float) - (ref[key] if ref else 0.0) for key in ("x", "y")}
+    half = half_span(values.values(), 0.05)
     per, unit = time_unit(t[-1] if len(t) else 0.0)
     style = "o-" if len(t) <= 500 else "-"
     fig = Figure(figsize=(9, 6))
     axes = fig.subplots(2, 1, sharex=True)
     for ax, key, colour in zip(axes, ("x", "y"), ("C0", "C1")):
-        ax.plot(t / per, np.asarray(rows[f"{key}_px"], float), style, ms=3, lw=0.8, color=colour)
-        ax.set_ylabel(f"{key} (sensor px)")
+        v = values[key]
+        ax.plot(t / per, v, style, ms=3, lw=0.8, color=colour)
+        centre = v.mean() if len(v) else 0.0
+        ax.set_ylim(centre - half, centre + half)
+        ax.set_ylabel(f"{key} − {ref['name']} (px)" if ref else f"{key} (sensor px)")
         ax.grid(alpha=0.3)
     axes[-1].set_xlabel(f"time since the start ({unit})")
     axes[0].set_title(title)
@@ -91,9 +109,10 @@ class StabilityPanel(QtWidgets.QGroupBox):
         help_text = QtWidgets.QLabel(
             "How far, and on what timescale, does the spot drift? Choose the interval, start, leave it running, "
             "stop: the Gaussian fits (up to 10 / s) are averaged over each interval into one point (mean centre, "
-            "its standard deviation, number of fits). The plot shows x and y minus their first value against "
-            "time, in the units of the fit menu. The points go to &lt;folder&gt;/&lt;name&gt;_&lt;time&gt;/"
-            "stability.csv as they come (sensor px), with scan.json and a plot when stopped.")
+            "its standard deviation, number of fits). The plots show x and y against time, as in the fit readout "
+            "or relative to a reference point, each centred on its mean, both over the same range. The points go "
+            "to &lt;folder&gt;/&lt;name&gt;_&lt;time&gt;/stability.csv as they come (sensor px), with scan.json "
+            "and a plot when stopped.")
         help_text.setWordWrap(True)
         help_text.setStyleSheet("color: gray")
 
@@ -114,27 +133,39 @@ class StabilityPanel(QtWidgets.QGroupBox):
         folder_row = QtWidgets.QHBoxLayout()
         folder_row.addWidget(self.folder, 1)
         folder_row.addWidget(self._browse_btn)
+        self._refs = []                     # the viewer's reference points (sensor px), see set_references
+        self.relative = QtWidgets.QComboBox()
+        self.relative.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.relative.setMinimumContentsLength(16)
+        self.relative.setToolTip("Plot the centre as in the fit readout, or its distance from a reference point "
+                                 "(Settings → Reference points). Display only: the file is in sensor px.")
+        self.relative.currentIndexChanged.connect(lambda _: self._redraw())
         form = QtWidgets.QFormLayout()
         form.addRow("Average over", self.interval)
         form.addRow("Name", self.name)
         form.addRow("Save in", folder_row)
+        form.addRow("Plot relative to", self.relative)
 
         self.btn = QtWidgets.QPushButton()
         self.btn.clicked.connect(lambda: self.stop() if self._log else self.start())
 
-        self.plot = pg.PlotWidget()
-        self.plot.setMinimumHeight(220)
-        self.plot.showGrid(x=True, y=True, alpha=0.3)
-        self.plot.getViewBox().setDefaultPadding(0.006)     # as the power scan: ≈ 2 % margin
-        self.plot.setMouseEnabled(x=False, y=False)         # always the automatic axes
-        self.plot.setMenuEnabled(False)
-        self.plot.hideButtons()
-        self.plot.setDownsampling(auto=True, mode="peak")   # many points: drawn at the screen's resolution
-        self.plot.addLegend(offset=(5, 5))
-        self.curves = {key: self.plot.plot([], [], pen=pg.mkPen(colour, width=1.5), symbol="o", symbolSize=4,
-                                           symbolPen=None, symbolBrush=colour, name=key)
-                       for key, colour in (("x", (100, 180, 255)), ("y", (255, 170, 0)))}
-        viewer.fit_units.currentIndexChanged.connect(lambda _: self._redraw())
+        # x above y on one time axis; the y ranges are set in _redraw (own mean, common span), so no auto-range
+        self.plots, self.curves = {}, {}
+        for key, colour in (("x", (100, 180, 255)), ("y", (255, 170, 0))):
+            plot = pg.PlotWidget()
+            plot.setMinimumHeight(150)
+            plot.showGrid(x=True, y=True, alpha=0.3)
+            plot.getViewBox().setDefaultPadding(0.006)      # time axis: ≈ 2 % margin, as the power scan
+            plot.setMouseEnabled(x=False, y=False)
+            plot.setMenuEnabled(False)
+            plot.hideButtons()
+            plot.setDownsampling(auto=True, mode="peak")    # many points: drawn at the screen's resolution
+            plot.getAxis("left").setWidth(70)               # the same in both: the time axes line up
+            self.curves[key] = plot.plot([], [], pen=pg.mkPen(colour, width=1.5), symbol="o", symbolSize=4,
+                                         symbolPen=None, symbolBrush=colour)
+            self.plots[key] = plot
+        self.plots["x"].setXLink(self.plots["y"])
+        self.plots["x"].getAxis("bottom").setStyle(showValues=False)    # the time is read under the y plot
 
         self.status = QtWidgets.QLabel("")
         self.status.setWordWrap(True)
@@ -144,10 +175,11 @@ class StabilityPanel(QtWidgets.QGroupBox):
         layout.addWidget(help_text)
         layout.addLayout(form)
         layout.addWidget(self.btn)
-        layout.addWidget(self.plot)
+        layout.addWidget(self.plots["x"])
+        layout.addWidget(self.plots["y"])
         layout.addWidget(self.status)
         self._buttons()
-        self._redraw()
+        self.set_references([])
 
     def _browse(self):
         folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Save stability logs in", self.folder.text())
@@ -219,9 +251,11 @@ class StabilityPanel(QtWidgets.QGroupBox):
             self._log_point()
         self._log = None
         log["file"].close()
-        scan, n = log["scan"], self._n
+        scan, n, ref = log["scan"], self._n, self._reference()
         t, x, y = self._data[:n].T
         scan.meta.update(n_samples=n)
+        if ref:
+            scan.meta.update(plot_reference_point=dict(name=ref["name"], x_px=ref["x"], y_px=ref["y"]))
         if n:
             scan.meta.update(duration_s=round(float(t[-1]), 3), summary_px={
                 key: dict(mean=float(v.mean()), sd=float(v.std(ddof=1)) if n > 1 else 0.0, range=float(np.ptp(v)),
@@ -229,7 +263,7 @@ class StabilityPanel(QtWidgets.QGroupBox):
                 for key, v in (("x", x), ("y", y))})
         try:
             if n:
-                stability_figure(dict(t_s=t, x_px=x, y_px=y), scan.folder.name).savefig(
+                stability_figure(dict(t_s=t, x_px=x, y_px=y), scan.folder.name, ref).savefig(
                     scan.folder / "stability.png", dpi=130)
             folder = scan.finish()
         except OSError as err:              # the CSV is already complete
@@ -248,24 +282,53 @@ class StabilityPanel(QtWidgets.QGroupBox):
 
     # ---------- display ----------
 
+    def set_references(self, refs: list[dict]):
+        """The viewer's reference points (dicts with name, x, y in sensor px) for "Plot relative to"; the chosen
+        one stays chosen while its name exists. Called again when the fit menu's units or origin change."""
+        current = self.relative.currentText()
+        self._refs = [dict(r) for r in refs]
+        self.relative.blockSignals(True)
+        self.relative.clear()
+        self.relative.addItem("nothing: pixel values")
+        for r in self._refs:
+            self.relative.addItem(r["name"])
+        self.relative.setCurrentIndex(max(self.relative.findText(current), 0))
+        self.relative.blockSignals(False)
+        self._redraw()
+
+    def _reference(self) -> dict | None:
+        """The reference point chosen in "Plot relative to", None for the plain values."""
+        i = self.relative.currentIndex() - 1
+        return self._refs[i] if 0 <= i < len(self._refs) else None
+
     def _redraw(self, text: str = ""):
-        """Curves (minus the first point, fit-menu units, time in s / min / h) and the status lines."""
+        """The two plots (fit-menu units and origin, or minus the reference point; time in s / min / h; each
+        centred on its mean over the common span) and the status lines."""
         self._redrawn = time.perf_counter()
+        v = self.viewer
         t, x, y = self._data[:self._n].T
-        scale = self.viewer.fit_units.currentData()
-        unit = "px" if self.viewer.fit_units.currentIndex() == 0 else "µm"
+        scale, unit = v.fit_units.currentData(), "px" if v.fit_units.currentIndex() == 0 else "µm"
+        ref = self._reference()
+        if ref:
+            values = dict(x=(x - ref["x"]) * scale, y=(y - ref["y"]) * scale)
+        else:
+            fx, fy = v._in_fit_frame(x, y)
+            values = dict(x=fx * scale, y=fy * scale)
+        half = half_span(values.values(), 0.05 * scale)
         per, t_unit = time_unit(t[-1] if self._n else 0.0)
-        for key, v in (("x", x), ("y", y)):
-            self.curves[key].setData(t / per, (v - v[0]) * scale) if self._n else self.curves[key].setData([], [])
-        self.plot.setLabel("bottom", f"time since the start ({t_unit})")
-        self.plot.setLabel("left", f"centre − first point ({unit})")
+        for key, plot in self.plots.items():
+            self.curves[key].setData(t / per, values[key])
+            centre = float(values[key].mean()) if self._n else 0.0
+            plot.setYRange(centre - half, centre + half, padding=0)
+            plot.setLabel("left", f"{key} − {ref['name']} ({unit})" if ref else f"{key} ({unit})")
+        self.plots["y"].setLabel("bottom", f"time since the start ({t_unit})")
         lines = [text] if text else []
         if self._n:
             lines.append(f"{'Recording' if self._log else 'Last log'}: <b>{self._n}</b> points over "
-                         f"<b>{t[-1] / per:.1f} {t_unit}</b>")
-            for key, v in (("x", x), ("y", y)):
-                lines.append(f"{key}: now <b>{(v[-1] - v[0]) * scale:+.2f}</b>, range {np.ptp(v) * scale:.2f}, "
-                             f"sd {v.std() * scale:.2f} {unit}")
+                         f"<b>{t[-1] / per:.1f} {t_unit}</b>; both plots span {2 * half:.2f} {unit}")
+            for key, vals in values.items():
+                lines.append(f"{key}{' − ' + ref['name'] if ref else ''}: now <b>{vals[-1]:.2f}</b>, "
+                             f"mean {vals.mean():.2f}, range {np.ptp(vals):.2f}, sd {vals.std():.2f} {unit}")
         log = self._log
         if log is not None and log["fits"] and log["interval"] > 0:
             left = log["interval"] - (time.perf_counter() - log["t0"] - log["fits"][0][0])
