@@ -51,6 +51,8 @@ y, fits a Gaussian on an offset to each and offers (x0, y0) of maximum power
 as a reference point. Any power meter with power_w() and close() works
 (power_scan.py); the panel connects Thorlabs meters itself
 (thorlabs_power_meter), or pass one: run_live_view(cam, ..., power_meter=pm).
+The stability log (stability_panel.py) averages the fit centre over a chosen
+interval and logs and plots it against time, to see how a spot drifts.
 
 Every section of both docks folds to its title (click it); which are open is
 remembered between runs.
@@ -86,6 +88,7 @@ from .dead_pixels import all_bad_pixels, find_dead_pixels, load_dead_pixels, rep
 from .position_scan import POSITION_DECIMALS, PositionScan, format_position, latest_scan
 from .power_scan_panel import PowerScanPanel
 from .scan_analysis import ANALYSES, PSF_POSITION_ANALYSES
+from .stability_panel import StabilityPanel
 
 # Beam-profiler colour scale, the same as PSFPlotter.BEAM_CMAP: dark blue ->
 # blue -> cyan -> green -> yellow -> red, white only at saturation
@@ -691,7 +694,7 @@ class LiveView(QtWidgets.QMainWindow):
 
     def _build_measurements(self):
         """Measurements dock: focal-plane scan (snapshots at hand-stepped positions + analysis), PSF vs target and
-        camera position, power-meter scan."""
+        camera position, power-meter scan, position stability log."""
         self.scan_name = QtWidgets.QLineEdit("focus scan")
         self.scan_start = _PositionSpin()
         self.scan_step = _PositionSpin(-1e3, 1e3)
@@ -827,6 +830,9 @@ class LiveView(QtWidgets.QMainWindow):
                                      pz_saved, opened=False))
         self.power_panel = PowerScanPanel(self, self._power_meter)
         layout.addWidget(_Section("Power-meter scan (maximum transmission, x / y)", self.power_panel,
+                                  self._settings, opened=False))
+        self.stability_panel = StabilityPanel(self)
+        layout.addWidget(_Section("Position stability (drift of the spot centre)", self.stability_panel,
                                   self._settings, opened=False))
         layout.addStretch(1)
         scroll = QtWidgets.QScrollArea()
@@ -1588,6 +1594,7 @@ class LiveView(QtWidgets.QMainWindow):
             self._fit = fit
             self._fit_history.append((fit["x0"], fit["y0"]))   # log of the fitted centres (sensor pixels)
             self.power_panel.on_fit(fit)                       # a point of a running power-meter scan
+            self.stability_panel.on_fit(fit)                   # and of a running stability log
         self._fit_time = time.perf_counter()   # interval counted from the end of the fit
         self._show_fit()
 
@@ -1981,6 +1988,7 @@ class LiveView(QtWidgets.QMainWindow):
         store.setValue("region_bg", self.region_bg.isChecked())
         store.setValue("fit_in_region", self.fit_in_region.isChecked())
         self.power_panel.shutdown()          # releases the power meter
+        self.stability_panel.shutdown()      # saves a running log
         self.set_live(False)
         self._png_pool.shutdown(wait=True)   # finish the PNGs still being drawn
         super().closeEvent(event)

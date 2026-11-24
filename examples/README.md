@@ -112,6 +112,17 @@ when several are plugged in. A snapshot takes ~0.3 s (the camera is armed for ea
   `camera_live_view.power_scan.load_power_scan(folder)` reads a scan back. Any meter
   object with `power_w()` and `close()` can be passed instead:
   `run_live_view(cam, ..., power_meter=meter)`.
+- Live view "Measurements" dock, **position stability**: how far, and on what timescale,
+  does the spot drift? Choose the interval ("Average over", e.g. 30 s; 0 = every fit),
+  start and leave it running: the Gaussian fits (up to 10 / s) of each interval are
+  averaged into one point, plotted live as x and y minus their first value against the
+  time since the start (s, min or h as it grows; units of the fit menu). "Stop and save"
+  ends it. Each point is written as it comes to `<folder>/<name>_<time>/stability.csv`:
+  mean time and centre, the centre's standard deviation and number of fits in the
+  interval, mean 1/e² radii and peak (sensor px). `scan.json` has the camera settings,
+  the start time (`started_unix_s`) and, once stopped, the mean, standard deviation,
+  range and drift of x and y; `stability.png` plots x and y against time.
+  `camera_live_view.stability_panel.load_stability(folder)` reads a log back.
 - The highest count in the orange analysis square is written above it in large white
   letters with a black edge, readable on every colour of the scale; magenta with
   "SATURATED" when the raw frame clips in the square.
