@@ -41,16 +41,19 @@ centre, 1/e² radii, ellipticity (minor / major) and major-axis angle are shown 
 sensor, from the top-left pixel or the camera centre, and the ellipse is
 drawn on the image.
 
-"Alignment" dock (tabbed behind the settings; float it into its own window):
-a focal-plane scan takes raw snapshots at positions the user steps through
-by hand (position_scan.py, data/alignment_data/<name>_<stamp>/) and runs
-the chosen analysis (scan_analysis.ANALYSES) when the scan is finished. The
-power-meter scan (power_scan_panel.py) logs the live fit centre against the
-power behind an aperture while the beam is moved across it, along x or y,
-fits a Gaussian on an offset to each and offers (x0, y0) of maximum power as
-a reference point. Any power meter with power_w() and close() works
+"Measurements" dock (tabbed behind the settings; float it into its own
+window): a focal-plane scan takes raw snapshots at positions the user steps
+through by hand (position_scan.py, data/alignment_data/<name>_<stamp>/) and
+runs the chosen analysis (scan_analysis.ANALYSES) when the scan is finished.
+The power-meter scan (power_scan_panel.py) logs the live fit centre against
+the power behind an aperture while the beam is moved across it, along x or
+y, fits a Gaussian on an offset to each and offers (x0, y0) of maximum power
+as a reference point. Any power meter with power_w() and close() works
 (power_scan.py); the panel connects Thorlabs meters itself
 (thorlabs_power_meter), or pass one: run_live_view(cam, ..., power_meter=pm).
+
+Every section of both docks folds to its title (click it); which are open is
+remembered between runs.
 
 The highest count in the analysis region is written above it in white with
 a black outline (magenta when the raw frame saturates there), readable on
@@ -158,6 +161,42 @@ class _PanelWheel(QtCore.QObject):
             event.ignore()   # Qt then hands it to the parents, up to the scroll area
             return True
         return False
+
+
+class _Section(QtWidgets.QWidget):
+    """A panel section that folds to its title: click the title to show or hide the box below it. Whether it is
+    open is remembered between runs. Its minimum width is that of the open section, so the panel keeps its
+    width when sections fold."""
+
+    def __init__(self, title: str, body: QtWidgets.QWidget, settings: tuple[str, str], opened: bool = True):
+        super().__init__()
+        self.title, self.body, self._settings = title, body, settings
+        self._key = "sections/" + re.sub(r"\W+", "_", title).strip("_")
+        self.header = QtWidgets.QPushButton()
+        self.header.setCheckable(True)
+        self.header.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.header.setToolTip("Click to show / hide")
+        self.header.setStyleSheet("QPushButton { text-align: left; font-weight: bold; border: none; "
+                                  "background: transparent; padding: 4px 2px; } "
+                                  "QPushButton:hover { color: palette(highlight); }")
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.header)
+        layout.addWidget(body)
+        self.header.setChecked(QtCore.QSettings(*settings).value(self._key, opened) in (True, "true"))
+        self._fold(self.header.isChecked(), save=False)
+        self.header.toggled.connect(self._fold)
+
+    def _fold(self, opened: bool, save: bool = True):
+        self.header.setText(("▾  " if opened else "▸  ") + self.title)
+        self.body.setVisible(opened)
+        if save:
+            QtCore.QSettings(*self._settings).setValue(self._key, opened)
+
+    def minimumSizeHint(self) -> QtCore.QSize:
+        hint = super().minimumSizeHint()
+        return QtCore.QSize(max(hint.width(), self.body.minimumSizeHint().width()), hint.height())
 
 
 class _PanViewBox(pg.ViewBox):
@@ -351,7 +390,7 @@ class LiveView(QtWidgets.QMainWindow):
         self._dead_path = Path(getattr(cam, "dead_pixel_file", self.data_root / "dead_pixels.json"))
         self._dead_accum = None     # raw frames being averaged for "Find dead pixels"
         self._raw_last = None       # newest raw frame (before background subtraction)
-        self._scan = None           # running PositionScan, see _build_alignment
+        self._scan = None           # running PositionScan, see _build_measurements
         self._pz = None             # running two-axis PSF experiment (PositionScan with axes)
         self.region_roi = None          # its analysis region on the image
         self._figures = []          # analysis windows kept alive
@@ -361,9 +400,9 @@ class LiveView(QtWidgets.QMainWindow):
 
         self._build_toolbar()
         self._build_controls()
-        self._build_alignment()
+        self._build_measurements()
         self._wheel_filter = _PanelWheel(self)
-        for dock in (self.dock, self.align_dock):   # the wheel scrolls the panels, not the values in them
+        for dock in (self.dock, self.measure_dock):   # the wheel scrolls the panels, not the values in them
             for kind in (QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox, QtWidgets.QAbstractSlider):
                 for w in dock.widget().findChildren(kind):
                     w.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)   # no focus from the wheel
@@ -399,13 +438,13 @@ class LiveView(QtWidgets.QMainWindow):
         bar.addAction(self.act_save)
         self.toolbar = bar
 
-    @staticmethod
-    def _group(title: str, *widgets) -> QtWidgets.QGroupBox:
-        box = QtWidgets.QGroupBox(title)
+    def _group(self, title: str, *widgets, opened: bool = True) -> _Section:
+        """A foldable section titled `title` with the widgets in a box (open the first time if `opened`)."""
+        box = QtWidgets.QGroupBox()
         layout = QtWidgets.QVBoxLayout(box)
         for w in widgets:
             layout.addWidget(w)
-        return box
+        return _Section(title, box, self._settings, opened)
 
     def _unit_box(self, tooltip: str) -> QtWidgets.QComboBox:
         """Input-unit menu (SCAN_UNITS); its data is the factor to mm."""
@@ -646,12 +685,13 @@ class LiveView(QtWidgets.QMainWindow):
         self.act_settings.setToolTip("Show / hide the settings column (drag its tab out for a separate window)")
         self.toolbar.addAction(self.act_settings)
         act_reset = QtGui.QAction("Reset layout", self)
-        act_reset.setToolTip("Settings and Alignment tabbed on the left, window maximised")
+        act_reset.setToolTip("Settings and Measurements tabbed on the left, window maximised")
         act_reset.triggered.connect(self.reset_layout)
         self.toolbar.addAction(act_reset)
 
-    def _build_alignment(self):
-        """Alignment helpers dock: the focal-plane scan (snapshots at hand-stepped positions + analysis)."""
+    def _build_measurements(self):
+        """Measurements dock: focal-plane scan (snapshots at hand-stepped positions + analysis), PSF vs target and
+        camera position, power-meter scan."""
         self.scan_name = QtWidgets.QLineEdit("focus scan")
         self.scan_start = _PositionSpin()
         self.scan_step = _PositionSpin(-1e3, 1e3)
@@ -775,17 +815,19 @@ class LiveView(QtWidgets.QMainWindow):
         help_text.setWordWrap(True)
         help_text.setStyleSheet("color: gray")
 
+        # sections folded the first time: the dock opens as a list of its measurements
         panel = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(panel)
         layout.addWidget(self._group("Focal plane scan", help_text, form_widget, self.scan_run, self.scan_status,
                                      self.scan_btn_start, self.scan_btn_take, self.scan_btn_retake,
-                                     self.scan_btn_finish, self.scan_btn_cancel, analyse))
+                                     self.scan_btn_finish, self.scan_btn_cancel, analyse, opened=False))
         layout.addWidget(self._group("PSF vs target and camera position", pz_help, pz_widget,
                                      self.pz_run, self.pz_status, self.pz_btn_start, self.pz_btn_take,
                                      self.pz_btn_drop, self.pz_btn_bg, self.pz_btn_finish, self.pz_btn_cancel,
-                                     pz_saved))
+                                     pz_saved, opened=False))
         self.power_panel = PowerScanPanel(self, self._power_meter)
-        layout.addWidget(self.power_panel)
+        layout.addWidget(_Section("Power-meter scan (maximum transmission, x / y)", self.power_panel,
+                                  self._settings, opened=False))
         layout.addStretch(1)
         scroll = QtWidgets.QScrollArea()
         scroll.setWidget(panel)
@@ -793,30 +835,30 @@ class LiveView(QtWidgets.QMainWindow):
         scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setMinimumWidth(max(self.PANEL_MIN_WIDTH, panel.minimumSizeHint().width() + 16))  # never clipped
-        self.align_dock = QtWidgets.QDockWidget("Alignment", self)
-        self.align_dock.setObjectName("alignment")
-        self.align_dock.setWidget(scroll)
-        self.align_dock.setFeatures(self.dock.features())
-        self.align_dock.setAllowedAreas(self.dock.allowedAreas())
-        self.addDockWidget(QtCore.Qt.DockWidgetArea.LeftDockWidgetArea, self.align_dock)
-        self.tabifyDockWidget(self.dock, self.align_dock)   # tabs with the settings; drag it out for its own window
+        self.measure_dock = QtWidgets.QDockWidget("Measurements", self)
+        self.measure_dock.setObjectName("measurements")
+        self.measure_dock.setWidget(scroll)
+        self.measure_dock.setFeatures(self.dock.features())
+        self.measure_dock.setAllowedAreas(self.dock.allowedAreas())
+        self.addDockWidget(QtCore.Qt.DockWidgetArea.LeftDockWidgetArea, self.measure_dock)
+        self.tabifyDockWidget(self.dock, self.measure_dock)   # tabs with the settings; drag it out for its own window
         self.dock.raise_()
         # One label per dock: the tabs sit on top, and a tabbed dock hides its own title bar.
         # GroupedDragging lets a tab be dragged out into a window of its own (Qt allows it only then).
         self.setTabPosition(QtCore.Qt.DockWidgetArea.AllDockWidgetAreas, QtWidgets.QTabWidget.TabPosition.North)
         self.setDockOptions(self.dockOptions() | QtWidgets.QMainWindow.DockOption.GroupedDragging)
-        for dock in (self.dock, self.align_dock):
+        for dock in (self.dock, self.measure_dock):
             for signal in (dock.topLevelChanged, dock.dockLocationChanged, dock.visibilityChanged):
                 signal.connect(self._dock_titles)   # a bound method: disconnected when the window is deleted
         self._dock_titles()
-        act = self.align_dock.toggleViewAction()
-        act.setText("Alignment")
-        act.setToolTip("Show / hide the alignment helpers (drag its tab out for a separate window)")
+        act = self.measure_dock.toggleViewAction()
+        act.setText("Measurements")
+        act.setToolTip("Show / hide the measurements (drag its tab out for a separate window)")
         self.toolbar.insertAction(self.toolbar.actions()[-1], act)
 
     def _dock_titles(self, *_):
         """Hide the title bar of a dock while it shares tabs with another (the tab is its label)."""
-        for dock in (self.dock, self.align_dock):
+        for dock in (self.dock, self.measure_dock):
             tabbed = not dock.isFloating() and any(
                 other.toggleViewAction().isChecked() and not other.isFloating()
                 for other in self.tabifiedDockWidgets(dock))
@@ -1917,11 +1959,11 @@ class LiveView(QtWidgets.QMainWindow):
             self.showMaximized()   # fills the screen minus the taskbar, so nothing is hidden behind it
 
     def reset_layout(self):
-        for dock in (self.dock, self.align_dock):
+        for dock in (self.dock, self.measure_dock):
             dock.setFloating(False)
             self.addDockWidget(QtCore.Qt.DockWidgetArea.LeftDockWidgetArea, dock)
             dock.show()
-        self.tabifyDockWidget(self.dock, self.align_dock)
+        self.tabifyDockWidget(self.dock, self.measure_dock)
         self.dock.raise_()
         self._dock_titles()
         self.resizeDocks([self.dock], [self.PANEL_MIN_WIDTH], QtCore.Qt.Orientation.Horizontal)
@@ -1950,7 +1992,7 @@ def run_live_view(cam, data_root: str | Path, experiment: str = "live view", opt
     Open the viewer on `cam` and block until the window is closed. optics
     (wavelength_nm, na, magnification) sets the first Airy zero in the cut window.
     power_meter: an open meter for the power-meter scan (power_scan.py interface;
-    closed by the viewer), or None to connect one from the Alignment dock.
+    closed by the viewer), or None to connect one from the Measurements dock.
     """
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     window = LiveView(cam, data_root, experiment, optics, power_meter)

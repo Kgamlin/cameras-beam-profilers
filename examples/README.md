@@ -58,15 +58,17 @@ when several are plugged in. A snapshot takes ~0.3 s (the camera is armed for ea
   repo's `data/` on a PC without it; `data/` is ignored by git).
 - `aoi` in `CONFIG` reads out only a rectangle of the sensor (faster, smaller files); the
   rectangle is recorded in the metadata.
-- Live view layout: Settings and Alignment are two docks sharing tabs at the top of the
+- Live view layout: Settings and Measurements are two docks sharing tabs at the top of the
   left column (the tab is the only label while they are tabbed). Drag the separator to
   widen them, drag a tab out to make that dock a window of its own (a dock on its own
   has a title bar again: drag it or double-click it to dock it back), drop it on the
   right, or hide it with its toolbar button to give the image the whole screen. Each
-  scrolls when taller than the screen. The window remembers its size, position and dock
-  layout between runs; "Reset layout" puts everything back (both tabbed on the left,
-  window maximised).
-- Live view "Alignment" dock (tab next to Settings; drag it out for its own window): the
+  scrolls when taller than the screen. Every section folds to its title (click the
+  title; ▸ folded, ▾ open), so the ones not in use take no room; the Measurements
+  sections start folded. The window remembers its size, position, dock layout and which
+  sections are open between runs; "Reset layout" puts the docks back (both tabbed on the
+  left, window maximised).
+- Live view "Measurements" dock (tab next to Settings; drag it out for its own window): the
   **focal plane scan**. Enter a name, the start position and the step (typed in mm, inch
   or µm; positions are stored and analysed in mm), start the scan, take a snapshot, move
   the camera by the step (or by anything else: "Next snapshot at" is pre-filled with the
@@ -82,7 +84,7 @@ when several are plugged in. A snapshot takes ~0.3 s (the camera is armed for ea
   plane, per axis and averaged. `examples/analyze_scan.py` runs the same analysis on a
   saved scan; add your own to `scan_analysis.ANALYSES` (a function `folder -> Figure`)
   and it appears in the dock's menu.
-- Live view "Alignment" dock, **PSF vs target and camera position**: place the orange
+- Live view "Measurements" dock, **PSF vs target and camera position**: place the orange
   analysis square on the PSF ("Centre region on the current fit", or drag it), start, then
   for every shot type the target z and camera z (each with its own unit: mm, inch or µm;
   saved in mm) and take a snapshot; take a background with the PSF light blocked (one per
@@ -96,7 +98,7 @@ when several are plugged in. A snapshot takes ~0.3 s (the camera is armed for ea
   Strehl ratio and Zernikes vs position (three figures), which runs when the experiment
   is finished. An analysis may return one figure or a list of them. Started from
   `examples/live_view.py` the menu says "none registered".
-- Live view "Alignment" dock, **power-meter scan**: where on the camera is the power behind
+- Live view "Measurements" dock, **power-meter scan**: where on the camera is the power behind
   an aperture / fibre highest? Needs Thorlabs' Optical Power Monitor software (its TLPM
   driver; close the OPM application itself). "Find", "Connect", choose x or y, start, and
   move the beam slowly across: every Gaussian fit of the spot adds a point (fit centre,

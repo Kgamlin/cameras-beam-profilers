@@ -1,5 +1,5 @@
 """
-The power-meter scan in the live viewer's Alignment dock (power_scan.py does
+The power-meter scan in the live viewer's Measurements dock (power_scan.py does
 the reading, fitting and saving).
 
 Connect the meter, choose x or y, start, and move the beam slowly across the
@@ -35,7 +35,7 @@ class PowerScanPanel(QtWidgets.QGroupBox):
     STALE_S = 3.0           # no new reading for this long: say so
 
     def __init__(self, viewer, power_meter=None):
-        super().__init__("Power-meter scan (maximum transmission, x / y)")
+        super().__init__()                  # the viewer gives it its title (a foldable section)
         self.viewer = viewer
         self.meter, self.reader = None, None
         self._run = None            # running scan: dict(axis, t0, samples, paused)
