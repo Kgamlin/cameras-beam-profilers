@@ -12,6 +12,6 @@ img, path = cam.snapshot(experiment_name="alignment", save_preview=True)
 cam.close()
 """
 
-from .zelux import ThorlabsZelux
+from .zelux import ThorlabsZelux, list_cameras
 
-__all__ = ["ThorlabsZelux"]
+__all__ = ["ThorlabsZelux", "list_cameras"]

@@ -6,7 +6,7 @@ Scientific Camera SDK.
 The SDK's native DLL comes with ThorImageCAM / ThorCam; this class talks to it
 through ctypes (_tsi_api.py), so Thorlabs' Python package is not needed.
 
-Same snapshot interface as cinogy_uc480.CinCamUC480 and allied_vision.AlviumG1:
+Same snapshot interface as the other cameras (camera_common.CameraBase):
 - camera configuration is slow and happens once
 - snapshots are fast and never query hardware
 - all camera metadata is cached internally
@@ -17,12 +17,12 @@ and reconnect() for a camera whose USB link dropped.
 """
 
 import ctypes as C
-import json
 import time
 
 import numpy as np
 from pathlib import Path
-from datetime import datetime
+
+from camera_common import CameraBase
 
 try:
     from . import _tsi_api as api
@@ -30,10 +30,12 @@ except ImportError:              # the file is run directly (python zelux.py, or
     import _tsi_api as api
 
 
-class ThorlabsZelux:
+class ThorlabsZelux(CameraBase):
     """
     Snapshot-oriented camera class.
     """
+
+    _LOG = "[Zelux]"
 
     # ---------- Declarative parameter registry ----------
     _PARAMETERS = {
@@ -91,34 +93,15 @@ class ThorlabsZelux:
             black_level : int or None
                 Black-level offset (counts); None keeps the camera's.
         """
-        self._cfg = config
-
-        self.data_root = Path(self._cfg["data_root"])
-        self.data_root.mkdir(parents=True, exist_ok=True)
-
-        self.camera_id = self._cfg.get("camera_id", None)
+        super().__init__(config)
         self._h = None
         self._live = False
         self._fps, self._fps_mark = 0.0, None
         self._lost_warned = False
-        self._camera_metadata = {}
-
         self._dll, self.dll_path = api.load_api(self._cfg.get("dll_path", None))
         api.open_sdk()
         self._sdk_open = True
-
-        try:
-            self._connect_camera()
-            self._apply_initial_settings()
-            # ---- Metadata cache (must come LAST) ----
-            self._camera_metadata = self._query_static_metadata()
-        except Exception:
-            # Release the camera before re-raising, otherwise nothing else can open it
-            try:
-                self.close()
-            except Exception:
-                pass
-            raise
+        self._open()
 
     # ---------- Camera connection ----------
 
@@ -272,17 +255,7 @@ class ThorlabsZelux:
     # ---------- Declarative configuration ----------
 
     def _apply_initial_settings(self):
-        """
-        Apply all camera parameters from the configuration dictionary.
-        """
-        for param, spec in self._PARAMETERS.items():
-            value = self._cfg.get(param, None)
-            if value is None:
-                value = spec.get("default", None)
-            if value is None:
-                continue
-            getattr(self, spec["setter"])(value)
-
+        super()._apply_initial_settings()
         self.reset_aoi()
 
     # ---------- Metadata cache ----------
@@ -333,16 +306,7 @@ class ThorlabsZelux:
         lo, hi = self._gain_index_range()
         return 0.0 if hi <= lo else self._index_to_db(self._get("tl_camera_get_gain"))
 
-    # ---------- Settable ranges and current values (for viewers) ----------
-
-    @property
-    def exposure_us(self) -> float:
-        """Exposure actually in force (us), from the cache."""
-        return self._camera_metadata["exposure_us"]
-
-    @property
-    def gain_db(self) -> float:
-        return self._camera_metadata["gain_db"]
+    # ---------- Settable ranges (for viewers) ----------
 
     def exposure_range_us(self) -> tuple[float, float]:
         lo, hi = C.c_longlong(), C.c_longlong()
@@ -514,63 +478,38 @@ class ThorlabsZelux:
         """Frames per second reaching the PC (live mode)."""
         return self._fps
 
-    # ---------- Snapshot saving ----------
 
-    def snapshot(
-        self,
-        experiment_name: str,
-        comment: str = "",
-        save_preview: bool = False,
-        save_metadata: bool = True,
-        path: str | Path = None,
-        filename: str = None,
-        exposure_time_us: int = None,
-        cropping_params: dict = None,
-        plot_psf_3d: bool = False,
-    ) -> tuple[np.ndarray, Path]:
-        """
-        Acquire and save a single snapshot with cached metadata.
-        """
-        timestamp = datetime.now().strftime("%Y_%m_%d-%H_%M_%S")
-        base_dir = self.data_root / experiment_name / f"snapshot_{timestamp}" if path is None else Path(path)
-        base_dir.mkdir(parents=True, exist_ok=True)
-        stem = timestamp if filename is None else filename
-
-        if exposure_time_us is not None:
-            self.set_exposure(exposure_time_us)
-            print("set exposure time to given value", exposure_time_us)
-
-        if cropping_params is not None:
-            self.set_aoi(**cropping_params)
-        try:
-            img = self.capture_frame()
-            metadata = {**self._camera_metadata, "timestamp": timestamp, "comment": comment}
-        finally:
-            if cropping_params is not None:
-                self.reset_aoi()
-
-        if exposure_time_us is not None:
-            default_us = self._cfg.get("exposure_us") or self._PARAMETERS["exposure_us"]["default"]
-            self.set_exposure(default_us)
-            print("set back exposure time us to default value", default_us)
-
-        np.save(base_dir / f"data_{stem}.npy", img)
-
-        if save_preview:
-            # Shared PSF preview plots live in the allied_vision package for now
-            from allied_vision.camera_plot_helpers import save_psf_2d, save_psf_3d
-            title = f"{experiment_name}\n{timestamp}"
-            save_psf_2d(img, base_dir / f"preview_{stem}.png", title=title, max_value=self.max_value)
-            if plot_psf_3d:
-                name_3d = f"preview_3d_{filename}_{timestamp}.png" if filename is not None else f"preview_3d_{timestamp}.png"
-                save_psf_3d(img, base_dir / name_3d, title=title, max_value=self.max_value)
-
-        if save_metadata:
-            with open(base_dir / f"metadata_{stem}.json", "w") as f:
-                json.dump(metadata, f, indent=4)
-
-        print(f"[Zelux] Snapshot saved to {base_dir}")
-        return img, base_dir
+def list_cameras(skip=(), dll_path=None, wait_s: float = 2.0) -> list[dict]:
+    """
+    Thorlabs cameras the SDK sees, for a camera picker: driver, camera_id (the
+    serial number, which ThorlabsZelux opens), model, and status. The SDK does
+    not say whether another program holds a camera, so each one is opened and
+    closed again at once: "free" if that works, "in use" if not. Serials in
+    `skip` (open in a viewer of ours) are not touched: status "not checked".
+    """
+    dll, _ = api.load_api(dll_path)
+    api.open_sdk()
+    try:
+        deadline = time.perf_counter() + wait_s     # cameras show up a moment after the SDK opens
+        while not (serials := api.discover()) and time.perf_counter() < deadline:
+            time.sleep(0.25)
+        found = []
+        for serial in serials:
+            entry = dict(driver="zelux", camera_id=serial, model="Thorlabs camera", status="not checked")
+            if serial not in skip:
+                h = C.c_void_p()
+                if dll.tl_camera_open_camera(serial.encode(), C.byref(h)) == 0:
+                    buf = C.create_string_buffer(api.STRING_MAX)
+                    if dll.tl_camera_get_model(h, buf, api.STRING_MAX) == 0:
+                        entry["model"] = f"Thorlabs {buf.value.decode(errors='replace').strip()}"
+                    dll.tl_camera_close_camera(h)
+                    entry["status"] = "free"
+                else:
+                    entry["status"] = "in use"
+            found.append(entry)
+        return found
+    finally:
+        api.close_sdk()
 
 
 if __name__ == "__main__":

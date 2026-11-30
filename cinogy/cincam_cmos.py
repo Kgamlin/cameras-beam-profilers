@@ -7,25 +7,26 @@ The CinCam CMOS 1201 is an IDS uEye UI-154xLE-M (1280 x 1024 mono CMOS,
 RayCi does not need to be running; it must in fact be closed, since only
 one program can hold the camera.
 
-Mirrors the AlviumG1 snapshot interface:
+Same snapshot interface as the other cameras (camera_common.CameraBase):
 - camera configuration is slow and happens once
 - snapshots are fast and never query hardware
 - all camera metadata is cached internally
 """
 
-import json
 import math
 
 import numpy as np
-from pathlib import Path
-from datetime import datetime
 from pyueye import ueye
 
+from camera_common import CameraBase
 
-class CinCamCMOS1201:
+
+class CinCamCMOS1201(CameraBase):
     """
     Snapshot-oriented camera class.
     """
+
+    _LOG = "[CinCam]"
 
     # ---------- Pixel format ----------
     # name -> (uEye colour mode, bits per pixel in memory, bit depth of the values)
@@ -89,35 +90,11 @@ class CinCamCMOS1201:
                 "auto" (highest Mono bit depth the camera supports) or an
                 explicit format: "Mono8", "Mono10", "Mono12".
         """
-        # Store config
-        self._cfg = config
-
-        # Data directory
-        self.data_root = Path(self._cfg["data_root"])
-        self.data_root.mkdir(parents=True, exist_ok=True)
-
-        # Camera ID (0 = first available camera)
-        self.camera_id = self._cfg.get("camera_id", None)
-        self._camera_metadata = {}
+        super().__init__(config)
         self._mem_ptr = None
         self._frame_rate_fps = None
         self._stale_frame = True  # next frame was exposed with old settings
-
-        try:
-            self._connect_camera()
-
-            # Apply user configuration (sets camera state)
-            self._apply_initial_settings()
-
-            # ---- Metadata cache (must come LAST) ----
-            self._camera_metadata = self._query_static_metadata()
-        except Exception:
-            # Release the camera before re-raising, otherwise RayCi cannot reopen it
-            try:
-                self.close()
-            except Exception:
-                pass
-            raise
+        self._open()
 
     # ---------- Camera connection ----------
 
@@ -173,13 +150,8 @@ class CinCamCMOS1201:
         """
         self._free_image_mem()
 
-        rect = ueye.IS_RECT()
-        self._check(
-            ueye.is_AOI(self.h_cam, ueye.IS_AOI_IMAGE_GET_AOI, rect, ueye.sizeof(rect)),
-            "is_AOI(get)",
-        )
-        self._width = int(rect.s32Width)
-        self._height = int(rect.s32Height)
+        aoi = self.aoi
+        self._width, self._height = aoi["width"], aoi["height"]
 
         self._mem_ptr = ueye.c_mem_p()
         self._mem_id = ueye.int()
@@ -207,7 +179,15 @@ class CinCamCMOS1201:
             ueye.is_FreeImageMem(self.h_cam, self._mem_ptr, self._mem_id)
         self._mem_ptr = None
 
-    # ---------- Declarative configuration ----------
+    # ---------- Area of interest ----------
+
+    @property
+    def aoi(self) -> dict:
+        """Readout rectangle in sensor pixels: offset_x, offset_y, width, height."""
+        rect = ueye.IS_RECT()
+        self._check(ueye.is_AOI(self.h_cam, ueye.IS_AOI_IMAGE_GET_AOI, rect, ueye.sizeof(rect)), "is_AOI(get)")
+        return dict(offset_x=int(rect.s32X), offset_y=int(rect.s32Y),
+                    width=int(rect.s32Width), height=int(rect.s32Height))
 
     def _set_aoi(self, x: int, y: int, width: int, height: int):
         rect = ueye.IS_RECT()
@@ -220,11 +200,12 @@ class CinCamCMOS1201:
         self._alloc_image_mem()
         self._stale_frame = True
 
-    def _uncrop_camera(self):
+    def reset_aoi(self):
+        """Read out the full sensor."""
         self._set_aoi(0, 0, self.sensor_width, self.sensor_height)
         print("AOI:", self._width, self._height, 0, 0)
 
-    def _crop_camera(
+    def set_aoi(
             self,
             offset_px: tuple[int, int] = (0, 0),
             width_px: int = None,
@@ -258,27 +239,9 @@ class CinCamCMOS1201:
         print(f"[CinCam] AOI set: offset=({ox}, {oy}), size=({w}x{h})")
 
     def _apply_initial_settings(self):
-        """
-        Apply all camera parameters from the configuration dictionary.
-        """
-        for param, spec in self._PARAMETERS.items():
-            value = self._cfg.get(param, None)
-
-            if value is None:
-                value = spec.get("default", None)
-
-            requires = spec.get("requires", None)
-            if requires is not None and not requires(self._cfg):
-                continue
-
-            if value is None:
-                continue
-
-            setter = getattr(self, spec["setter"])
-            setter(value)
-
+        super()._apply_initial_settings()
         # Full sensor AOI; also allocates the frame buffer for the pixel format
-        self._uncrop_camera()
+        self.reset_aoi()
 
     # ---------- Metadata cache ----------
 
@@ -458,99 +421,3 @@ class CinCamCMOS1201:
         rows = np.frombuffer(raw, dtype=np.uint8).reshape(self._height, self._pitch).view(dtype)
         img = rows[:, : self._width]
         return img.astype(np.uint16)
-
-    # ---------- Snapshot saving ----------
-
-    def snapshot(
-        self,
-        experiment_name: str,
-        comment: str = "",
-        save_preview: bool = False,
-        save_metadata : bool = True,
-        path : str|Path = None,
-        filename : str = None,
-        exposure_time_us: int = None,
-        cropping_params: dict = None,
-        plot_psf_3d: bool = False,
-
-    ) -> tuple[np.ndarray, Path]:
-        """
-        Acquire and save a single snapshot with cached metadata.
-        """
-        timestamp = datetime.now().strftime("%Y_%m_%d-%H_%M_%S")
-
-        if path is None:
-            base_dir = (
-                self.data_root
-                / experiment_name
-                / f"snapshot_{timestamp}"
-            )
-        else:
-            base_dir = Path(path)
-        base_dir.mkdir(parents=True, exist_ok=True)
-
-        if exposure_time_us is not None:
-            self.set_exposure(exposure_time_us)
-            print("set exposure time to given value", exposure_time_us)
-
-        if cropping_params is not None:
-            self._crop_camera(**cropping_params)
-        try:
-            img = self.capture_frame()
-        finally:
-            if cropping_params is not None:
-                self._uncrop_camera()
-
-        if exposure_time_us is not None:
-            exposure_us = self._cfg.get("exposure_us")
-            if exposure_us is not None:
-                default_value_us = exposure_us
-            else:
-                default_value_us = self._PARAMETERS["exposure_us"]["default"]
-            self.set_exposure(exposure_us=default_value_us)
-            print("set back exposure time us to default value", default_value_us)
-
-        final_path = base_dir / (
-                                f"data_{timestamp}.npy"
-                                if filename is None else
-                                f"data_{filename}.npy"
-                            )
-        np.save(final_path, img)
-
-        if save_preview:
-            preview_stem = (
-                f"preview_{timestamp}" if filename is None else f"preview_{filename}"
-            )
-            # Shared PSF preview plots live in the allied_vision package for now
-            from allied_vision.camera_plot_helpers import save_psf_2d, save_psf_3d
-            save_psf_2d(
-                img,
-                base_dir / f"{preview_stem}.png",
-                title=f"{experiment_name}\n{timestamp}",
-                max_value=self.max_value,
-            )
-            if plot_psf_3d:
-                save_psf_3d(
-                    img,
-                    base_dir / f"preview_3d_{filename}_{timestamp}.png" if filename is not None else base_dir / f"preview_3d_{timestamp}.png",
-                    title=f"{experiment_name}\n{timestamp}",
-                    max_value=self.max_value,
-                )
-        if save_metadata :
-            metadata = {
-                **self._camera_metadata,
-                "timestamp": timestamp,
-                "comment": comment,
-            }
-
-            with open(base_dir / (
-                                f"metadata_{timestamp}.json"
-                                if filename is None else
-                                f"metadata_{filename}.json"
-                            )
-                    , "w") as f:
-                json.dump(metadata, f, indent=4)
-
-        print(f"[CinCam] Snapshot saved to {base_dir}")
-
-        return img, base_dir

@@ -14,8 +14,8 @@ img, path = cam.snapshot(experiment_name="alignment", save_preview=True)
 cam.close()
 """
 
-from .cincam_uc480 import CinCamUC480
+from .cincam_uc480 import CinCamUC480, list_cameras
 
-__all__ = ["CinCamUC480"]
+__all__ = ["CinCamUC480", "list_cameras"]
 
 __version__ = "0.1.0"

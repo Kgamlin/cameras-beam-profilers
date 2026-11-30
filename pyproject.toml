@@ -30,4 +30,4 @@ ueye = [               # cinogy.CinCamCMOS1201 (CinCam through the CINOGY / RayC
 Repository = "https://github.com/UCBoulder/cameras-beam-profilers"
 
 [tool.setuptools]
-packages = ["allied_vision", "cinogy", "cinogy_uc480", "thorlabs_zelux", "thorlabs_power_meter", "camera_live_view"]
+packages = ["camera_common", "allied_vision", "cinogy", "cinogy_uc480", "thorlabs_zelux", "thorlabs_power_meter", "camera_live_view"]

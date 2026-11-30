@@ -24,27 +24,28 @@ the interface. Alvium and Mako (GigE) cameras share it; features whose names
 differ between the families are looked up by _feature().
 """
 
-import json
 import threading
 import time
 
 import numpy as np
 from pathlib import Path
-from datetime import datetime
-# import cv2 as cv   # kept for reference — no longer used for preview generation
 import vmbpy as vpy
 import matplotlib.pyplot as plt
 from vmbpy import AccessMode
+
+from camera_common import CameraBase
 
 # vmbpy's errors share only a private base class
 VMB_ERRORS = (vpy.VmbCameraError, vpy.VmbFeatureError, vpy.VmbFrameError, vpy.VmbSystemError,
               vpy.VmbTransportLayerError, vpy.VmbTimeout)
 
 
-class AlviumG1:
+class AlviumG1(CameraBase):
     """
     Snapshot-oriented camera class.
     """
+
+    _LOG = "[Camera]"
 
     # ---------- Pixel format ----------
     # Candidates for pixel_format="auto", highest bit depth first
@@ -56,10 +57,6 @@ class AlviumG1:
             "default": False,
             "setter": "set_exposure_auto",
         },
-        # "access_mode": {
-        #     "default": "Full",
-        #     "setter": "set_access_mode",
-        # },
         "pixel_format": {
             "default": "auto",
             "setter": "set_pixel_format",
@@ -110,40 +107,10 @@ class AlviumG1:
                 "auto" (highest Mono bit depth the camera supports) or an
                 explicit format such as "Mono8", "Mono10", "Mono12".
         """
-        # Store config
-        self._cfg = config
-
-        # Data directory
-        self.data_root = Path(self._cfg["data_root"])
-        self.data_root.mkdir(parents=True, exist_ok=True)
-
-        # Camera ID
-        self.camera_id = self._cfg.get("camera_id", None)
-        self._camera_metadata = {}
-
-        # ---- Camera connection & setup ----
-        self._vmb_ctx = vpy.VmbSystem.get_instance()
-        self._vmb_ctx.__enter__()  # enter ONCE
-
-        self.vmb = self._vmb_ctx
-
-        try:
-            self._connect_camera()
-            self._last_timestamp = None
-
-            # Apply user configuration (sets camera state)
-            self._camera_metadata = {}
-            self._apply_initial_settings()
-
-            # ---- Metadata cache (must come LAST) ----
-            self._camera_metadata = self._query_static_metadata()
-        except Exception:
-            # Release Vimba before re-raising, otherwise its threads keep Python from exiting
-            try:
-                self.close()
-            except Exception:
-                pass
-            raise
+        super().__init__(config)
+        self.vmb = vpy.VmbSystem.get_instance()
+        self.vmb.__enter__()  # enter ONCE; close() shuts Vimba down (else its threads keep Python from exiting)
+        self._open()
 
     # ---------- Camera connection ----------
 
@@ -313,11 +280,10 @@ class AlviumG1:
                         print(f"[Camera] while closing: {type(err).__name__} {err}")
                 self.cam._close()
         finally:
-            if hasattr(self, "_vmb_ctx"):
-                self._vmb_ctx._shutdown()  # <-- NOT __exit__()
+            if hasattr(self, "vmb"):
+                self.vmb._shutdown()  # <-- NOT __exit__()
 
-
-    # ---------- Declarative configuration ----------
+    # ---------- Area of interest ----------
 
     def get_roi(self) -> tuple[int, int, int, int]:
         """
@@ -329,18 +295,6 @@ class AlviumG1:
             int(self.cam.Width.get()),
             int(self.cam.Height.get()),
         )
-
-    def set_roi(self, offset_x: int, offset_y: int, width: int, height: int):
-        """
-        Set the area of interest directly, in the order the Alvium requires
-        (offsets to zero, then size, then offsets).
-        """
-        self.cam.OffsetX.set(self.cam.OffsetX.get_range()[0])
-        self.cam.OffsetY.set(self.cam.OffsetY.get_range()[0])
-        self.cam.Width.set(int(width))
-        self.cam.Height.set(int(height))
-        self.cam.OffsetX.set(int(offset_x))
-        self.cam.OffsetY.set(int(offset_y))
 
     def _uncrop_camera(self):
         # Reset offsets first (many cameras require this order)
@@ -375,8 +329,13 @@ class AlviumG1:
             print("[Camera] No cropping params given, skipping crop.")
             return
 
+        # Alvium requires: reset offsets → set size → set offsets. The size ranges shrink with the offsets
+        # (max width = sensor width − OffsetX), so they are read after the reset, else a region larger than
+        # the current one is clipped to what the current offsets leave.
         offx_min, _ = self.cam.OffsetX.get_range()
         offy_min, _ = self.cam.OffsetY.get_range()
+        self.cam.OffsetX.set(offx_min)
+        self.cam.OffsetY.set(offy_min)
         w_min, w_max = self.cam.Width.get_range()
         h_min, h_max = self.cam.Height.get_range()
 
@@ -391,36 +350,12 @@ class AlviumG1:
         w  = max((int(np.clip(width_px,  w_min, w_max - ox)) // w_inc) * w_inc, w_min)
         h  = max((int(np.clip(height_px, h_min, h_max - oy)) // h_inc) * h_inc, h_min)
 
-        # Alvium requires: reset offsets → set size → set offsets
-        self.cam.OffsetX.set(offx_min)
-        self.cam.OffsetY.set(offy_min)
         self.cam.Width.set(w)
         self.cam.Height.set(h)
         self.cam.OffsetX.set(ox)
         self.cam.OffsetY.set(oy)
 
         print(f"[Camera] AOI set: offset=({ox}, {oy}), size=({w}x{h})")
-
-
-    def _apply_initial_settings(self):
-        """
-        Apply all camera parameters from the configuration dictionary.
-        """
-        for param, spec in self._PARAMETERS.items():
-            value = self._cfg.get(param, None)
-
-            if value is None:
-                value = spec.get("default", None)
-
-            requires = spec.get("requires", None)
-            if requires is not None and not requires(self._cfg):
-                continue
-
-            if value is None:
-                continue
-
-            setter = getattr(self, spec["setter"])
-            setter(value)
 
     # ---------- Metadata cache ----------
 
@@ -708,124 +643,6 @@ class AlviumG1:
         if was_live:
             self.start_live()
 
-    # ---------- Snapshot saving ----------
-
-    def snapshot(
-        self,
-        experiment_name: str,
-        comment: str = "",
-        save_preview: bool = False,
-        save_metadata : bool = True,
-        path : str|Path = None,
-        filename : str = None,
-        calibrated_preview: bool = True,
-        exposure_time_us: int = None,
-        cropping_params: dict = None,
-        plot_psf_3d: bool = False,
-
-    ) -> tuple[np.ndarray, Path]:
-        """
-        Acquire and save a single snapshot with cached metadata.
-        """
-        timestamp = datetime.now().strftime("%Y_%m_%d-%H_%M_%S")
-
-        if path is None:
-            base_dir = (
-                self.data_root
-                / experiment_name
-                / f"snapshot_{timestamp}"
-            )
-        else:
-            base_dir = Path(path)
-        base_dir.mkdir(parents=True, exist_ok=True)
-
-        if exposure_time_us is not None:
-            self.set_exposure(exposure_time_us)
-            print("set exposure time to given value", exposure_time_us)
-
-        # With no cropping_params the camera's current ROI is used as-is
-        previous_roi = self.get_roi()
-        if cropping_params is not None:
-            self._crop_camera(**cropping_params)
-        try:
-            roi_used = self.get_roi()
-            img = self.capture_frame()
-        finally:
-            if cropping_params is not None:
-                # Put back whatever ROI was set before, rather than uncropping
-                self.set_roi(*previous_roi)
-
-        if exposure_time_us is not None:
-            exposure_us = self._cfg.get("exposure_us")
-            if exposure_us is not None:
-                default_value_us = exposure_us
-            else:
-                default_value_us = self._PARAMETERS["exposure_us"]["default"]
-            self.set_exposure(exposure_us=default_value_us)
-            print("set back exposure time us to defautl value",default_value_us)
-
-        final_path = base_dir / (
-                                f"data_{timestamp}.npy"
-                                if filename is None else
-                                f"data_{filename}.npy"
-                            )
-        np.save(final_path, img)
-
-        if save_preview:
-            preview_stem = (
-                f"preview_{timestamp}" if filename is None else f"preview_{filename}"
-            )
-            from .camera_plot_helpers import save_psf_2d, save_psf_3d
-            save_psf_2d(
-                img,
-                base_dir / f"{preview_stem}.png",
-                title=f"{experiment_name}\n{timestamp}",
-                max_value=self.max_value,
-            )
-            if plot_psf_3d:
-                save_psf_3d(
-                    img,
-                    base_dir / f"preview_3d_{filename}_{timestamp}.png" if filename is not None else base_dir / f"preview_3d_{timestamp}.png",
-                    title=f"{experiment_name}\n{timestamp}",
-                    max_value=self.max_value,
-                )
-            # --- Legacy B&W PNG (replaced by PSF colormap above) ---
-            # preview = img.astype(np.float32)
-            # if calibrated_preview:
-            #     preview /= 4095.0   # Mono12 physical scaling
-            # else:
-            #     preview /= preview.max()   # contrast stretch
-            # preview = (preview * 65535).astype(np.uint16)
-            # cv.imwrite(str(base_dir / f"{preview_stem}.png"), preview)
-        if save_metadata :
-            offset_x, offset_y, roi_w, roi_h = roi_used
-            metadata = {
-                **self._camera_metadata,
-                # AOI this frame was taken with: needed to map pixel positions
-                # back to sensor coordinates when the camera is cropped.
-                "roi": {
-                    "offset_x": offset_x,
-                    "offset_y": offset_y,
-                    "width": roi_w,
-                    "height": roi_h,
-                },
-                "timestamp": timestamp,
-                "comment": comment,
-            }
-
-            with open(base_dir / (
-                                f"metadata_{timestamp}.json"
-                                if filename is None else
-                                f"metadata_{filename}.json"
-                            )
-                    , "w") as f:
-                json.dump(metadata, f, indent=4)
-
-        print(f"[Camera] Snapshot saved to {base_dir}")
-
-        return img, base_dir
-
-
     def plot(
             self,
             experiment_name: str | None = None,
@@ -851,7 +668,7 @@ class AlviumG1:
             matplotlib colormap to override.
 
         """
-        from .camera_plot_helpers import PSF_CMAP
+        from camera_common.plot_helpers import PSF_CMAP
         if cmap is None:
             cmap = PSF_CMAP
 
@@ -904,3 +721,24 @@ class AlviumG1:
         plt.show()
 
 
+def list_cameras(include_simulators: bool = False, wait_s: float = 4.0) -> list[dict]:
+    """
+    Allied Vision cameras Vimba X sees, for a camera picker: driver, camera_id
+    (the Vimba ID, which AlviumG1 opens), model, and status "free" or "in use"
+    (another program has it, so full access is not permitted). Nothing is
+    opened. GigE cameras appear only once Vimba's discovery has run, hence the
+    wait. include_simulators: also list the Vimba X camera simulators.
+    """
+    with vpy.VmbSystem.get_instance() as vmb:
+        time.sleep(wait_s)
+        found = {}
+        for cam in vmb.get_all_cameras():
+            if "Simulator" in cam.get_interface_id() and not include_simulators:
+                continue
+            # a GigE camera reached through two network interfaces is listed once per interface, with the same ID:
+            # keep one entry, "free" if it is free through any of them
+            free = AccessMode.Full in cam.get_permitted_access_modes()
+            if cam.get_id() not in found or free:
+                found[cam.get_id()] = dict(driver="alvium", camera_id=cam.get_id(),
+                                           model=f"Allied Vision {cam.get_model()}", status="free" if free else "in use")
+        return list(found.values())

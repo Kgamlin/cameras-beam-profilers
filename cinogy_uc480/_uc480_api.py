@@ -64,6 +64,8 @@ IS_BLACKLEVEL_CMD_SET_OFFSET = 8
 IS_AUTO_BLACKLEVEL_OFF = 0
 IS_AUTO_BLACKLEVEL_ON = 1
 
+IS_USE_DEVICE_ID = 0x8000   # OR-ed into the handle given to is_InitCamera: open by device ID
+
 # ---------- Structures ----------
 
 
@@ -109,6 +111,22 @@ class IS_SIZE_2D(C.Structure):
     _fields_ = [("s32Width", C.c_int32), ("s32Height", C.c_int32)]
 
 
+class CAMERA_INFO(C.Structure):
+    """One entry of is_GetCameraList (UEYE_CAMERA_INFO; older uc480 DLLs leave FullModelName empty)."""
+    _fields_ = [
+        ("dwCameraID", C.c_uint32),   # user-set camera ID (1 by default, so not unique)
+        ("dwDeviceID", C.c_uint32),   # the system's enumeration number
+        ("dwSensorID", C.c_uint32),
+        ("dwInUse", C.c_uint32),      # another program (or process) has it open
+        ("SerNo", C.c_char * 16),
+        ("Model", C.c_char * 16),
+        ("dwStatus", C.c_uint32),
+        ("dwReserved", C.c_uint32 * 2),
+        ("FullModelName", C.c_char * 32),
+        ("dwReserved2", C.c_uint32 * 5),
+    ]
+
+
 # ---------- Function signatures ----------
 
 HIDS = C.c_uint32
@@ -119,6 +137,7 @@ _PD = C.POINTER(C.c_double)
 _SIGNATURES = {
     "is_GetDLLVersion": [],
     "is_GetNumberOfCameras": [_PI],
+    "is_GetCameraList": [_P],
     "is_InitCamera": [C.POINTER(HIDS), _P],
     "is_ExitCamera": [HIDS],
     "is_GetError": [HIDS, _PI, C.POINTER(C.c_char_p)],
@@ -227,3 +246,22 @@ def load_api(dll_path: str | None = None) -> tuple[C.WinDLL, str]:
           "'uc480 cmos, 1280x1024')? If none loaded: install the Thorlabs uc480 driver "
           "(ThorCam) or point the CINCAM_UC480_DLL environment variable at uc480_64.dll."
     )
+
+
+def camera_list(dll: C.WinDLL) -> list[dict]:
+    """Cameras the DLL sees, without opening any: serial, model, device_id and in_use for each."""
+    n = C.c_int(0)
+    dll.is_GetNumberOfCameras(C.byref(n))
+    if n.value <= 0:
+        return []
+
+    class CameraList(C.Structure):
+        _fields_ = [("dwCount", C.c_uint32), ("uci", CAMERA_INFO * n.value)]
+
+    found = CameraList(dwCount=n.value)
+    if dll.is_GetCameraList(C.byref(found)) != IS_SUCCESS:
+        return []
+    return [dict(serial=info.SerNo.decode(errors="replace").strip(),
+                 model=(info.FullModelName or info.Model).decode(errors="replace").strip(),
+                 device_id=int(info.dwDeviceID), in_use=bool(info.dwInUse))
+            for info in found.uci[:found.dwCount]]

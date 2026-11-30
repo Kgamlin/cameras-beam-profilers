@@ -15,6 +15,7 @@ One canonical camera layer for the yb2 lab — pull it into any project as a git
 | `allied_vision` | Allied Vision Alvium G1, Mako G-131B / G-319B | Vimba X SDK | this README |
 | `thorlabs_zelux` | Thorlabs Zelux CS165MU1, with a live mode | ThorImageCAM or ThorCam (brings the camera SDK DLL). No Thorlabs Python package. | [examples/README.md](examples/README.md) |
 | `camera_live_view` | Live viewer for any camera above with a live mode (pyqtgraph) | – | [examples/README.md](examples/README.md) |
+| `camera_common` | What the camera classes share: `CameraBase` (config dict, `snapshot()`), the preview plots | – | [camera_common/camera_base.py](camera_common/camera_base.py) |
 
 One example script per camera, and the live viewer, are in [examples/](examples/README.md).
 
@@ -227,14 +228,14 @@ Passed as a dict to `AlviumG1(config)`. Only `data_root` is required; every othe
 | `.set_exposure(us)` / `.set_gain(db)` | Change settings at runtime; the metadata cache follows. |
 | `.close()` | Reset to Mono8, close the camera, shut down the Vimba system. **Always call this** — an unclosed camera stays locked. |
 
-`snapshot()` also accepts `path` (override the output directory), `filename` (fixed stem instead of a timestamp), `exposure_time_us` (one-shot exposure, restored afterwards), `cropping_params` (`{"offset_px": (x, y), "width_px": w, "height_px": h}`, AOI restored afterwards), `plot_psf_3d`, `save_preview`, `save_metadata`, and `comment`.
+`snapshot()` also accepts `path` (override the output directory), `filename` (fixed stem instead of a timestamp), `exposure_time_us` (one-shot exposure, restored afterwards), `cropping_params` (`{"offset_px": (x, y), "width_px": w, "height_px": h}`, AOI restored afterwards), `plot_psf_3d`, `save_preview`, `save_metadata`, and `comment`. It is the same method for every camera (`camera_common.CameraBase`); the metadata records the readout region of the frame as `aoi` (offset_x, offset_y, width, height in sensor pixels).
 
 ### Plotting helpers
 
-Usable standalone on any 2-D array — no camera required:
+Usable standalone on any 2-D array — no camera required (`from allied_vision import ...` still works too):
 
 ```python
-from allied_vision import save_psf_2d, save_psf_3d
+from camera_common.plot_helpers import save_psf_2d, save_psf_3d
 
 save_psf_2d(img, "preview.png", title="PSF", max_value=cam.max_value)   # beam colours, log scale 0..max_value
 save_psf_3d(img, "preview_3d.png", title="PSF")  # 3-D surface
@@ -302,6 +303,10 @@ git commit -m "Bump cameras-beam-profilers to <short-sha>"
 
 The staged change is one line — the old SHA replaced by the new one. Review what you
 are pulling in first with `git -C external/cameras_beam_profilers log --oneline HEAD..origin/main`.
+
+An editable install lists the packages it found when it was made: when an update adds
+a package (e.g. `camera_common`), re-run `pip install -e external/cameras_beam_profilers`
+once, or the imports of the camera classes fail with `No module named 'camera_common'`.
 
 ### Making changes to the camera code from inside a project
 

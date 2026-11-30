@@ -8,7 +8,7 @@ it. Instead of the IDS driver bundled with CINOGY / RayCi, this class talks to
 the free Thorlabs "uc480" driver (an OEM build of the same uEye API) through
 ctypes. No RayCi, no pyueye.
 
-Same snapshot interface as cinogy.CinCamCMOS1201 and allied_vision.AlviumG1:
+Same snapshot interface as the other cameras (camera_common.CameraBase):
 - camera configuration is slow and happens once
 - snapshots are fast and never query hardware
 - all camera metadata is cached internally
@@ -19,12 +19,12 @@ settable ranges exposure_range_us() / gain_range_db().
 """
 
 import ctypes as C
-import json
 import math
 
 import numpy as np
 from pathlib import Path
-from datetime import datetime
+
+from camera_common import CameraBase
 
 try:
     from . import _uc480_api as api
@@ -32,10 +32,12 @@ except ImportError:              # the file is run directly (python cincam_uc480
     import _uc480_api as api
 
 
-class CinCamUC480:
+class CinCamUC480(CameraBase):
     """
     Snapshot-oriented camera class.
     """
+
+    _LOG = "[CinCam uc480]"
 
     # ---------- Pixel format ----------
     # name -> (uEye colour mode, bits per pixel in memory, bit depth of the values)
@@ -101,8 +103,9 @@ class CinCamUC480:
 
             Optional keys
             -------------
-            camera_id : int or None
-                uEye camera ID; None opens the first camera.
+            camera_id : str, int or None
+                Serial number (str) of the camera to open, or its uEye camera
+                ID (int, user-set, 1 by default); None opens the first free one.
             dll_path : str or None
                 Path to uc480_64.dll (or ueye_api_64.dll). None searches the
                 CINCAM_UC480_DLL environment variable, PATH and the usual
@@ -119,44 +122,13 @@ class CinCamUC480:
             black_level : int or None
                 Fixed black-level offset (0-255); turns off auto black level.
         """
-        # Store config
-        self._cfg = config
-
-        # Data directory
-        self.data_root = Path(self._cfg["data_root"])
-        self.data_root.mkdir(parents=True, exist_ok=True)
-
-        # Camera ID (0 = first available camera)
-        self.camera_id = self._cfg.get("camera_id", None)
-        self._camera_metadata = {}
+        super().__init__(config)
         self._mem_ptr = None
         self._live_bufs = []  # (pointer, id) of the live ring buffers; empty = not live
         self._frame_rate_fps = None
         self._stale_frame = True  # next frame was exposed with old settings
-
         self._dll, self.dll_path = api.load_api(self._cfg.get("dll_path", None))
-
-        try:
-            self._connect_camera()
-
-            # Apply user configuration (sets camera state)
-            self._apply_initial_settings()
-
-            # ---- Metadata cache (must come LAST) ----
-            self._camera_metadata = self._query_static_metadata()
-
-            # The first frames after opening are still exposed with the camera's
-            # power-on settings (~100 ms exposure), not ours: flush them.
-            for _ in range(self._STARTUP_STALE_FRAMES):
-                self._freeze()
-            self._stale_frame = False
-        except Exception:
-            # Release the camera before re-raising, otherwise nothing else can open it
-            try:
-                self.close()
-            except Exception:
-                pass
-            raise
+        self._open()
 
     # ---------- Camera connection ----------
 
@@ -173,7 +145,15 @@ class CinCamUC480:
         """
         Connect to the CinCam through the uc480 driver.
         """
-        h_cam = api.HIDS(self.camera_id or 0)
+        if isinstance(self.camera_id, str):   # a serial number: open that camera by its device ID
+            found = api.camera_list(self._dll)
+            match = [c for c in found if c["serial"] == self.camera_id]
+            if not match:
+                raise RuntimeError(f"[CinCam uc480] No camera with serial {self.camera_id}; the driver sees "
+                                   + (", ".join(c["serial"] for c in found) or "none"))
+            h_cam = api.HIDS(match[0]["device_id"] | api.IS_USE_DEVICE_ID)
+        else:
+            h_cam = api.HIDS(self.camera_id or 0)
         ret = self._dll.is_InitCamera(C.byref(h_cam), None)
         if ret != api.IS_SUCCESS:
             raise RuntimeError(
@@ -262,8 +242,6 @@ class CinCamUC480:
             self._dll.is_FreeImageMem(self.h_cam, self._mem_ptr, self._mem_id)
         self._mem_ptr = None
 
-    # ---------- Declarative configuration ----------
-
     # ---------- Area of interest ----------
 
     @property
@@ -334,27 +312,14 @@ class CinCamUC480:
         print(f"[CinCam uc480] AOI set: offset=({ox}, {oy}), size=({w}x{h})")
 
     def _apply_initial_settings(self):
-        """
-        Apply all camera parameters from the configuration dictionary.
-        """
-        for param, spec in self._PARAMETERS.items():
-            value = self._cfg.get(param, None)
-
-            if value is None:
-                value = spec.get("default", None)
-
-            requires = spec.get("requires", None)
-            if requires is not None and not requires(self._cfg):
-                continue
-
-            if value is None:
-                continue
-
-            setter = getattr(self, spec["setter"])
-            setter(value)
-
+        super()._apply_initial_settings()
         # Full sensor AOI; also allocates the frame buffer for the pixel format
         self.reset_aoi()
+        # The first frames after opening are still exposed with the camera's
+        # power-on settings (~100 ms exposure), not ours: flush them.
+        for _ in range(self._STARTUP_STALE_FRAMES):
+            self._freeze()
+        self._stale_frame = False
 
     # ---------- Metadata cache ----------
 
@@ -438,16 +403,7 @@ class CinCamUC480:
         )
         return int(offset.value)
 
-    # ---------- Settable ranges and current values (for viewers) ----------
-
-    @property
-    def exposure_us(self) -> float:
-        """Exposure actually in force (us), from the cache."""
-        return self._camera_metadata["exposure_us"]
-
-    @property
-    def gain_db(self) -> float:
-        return self._camera_metadata["gain_db"]
+    # ---------- Settable ranges (for viewers) ----------
 
     def exposure_range_us(self) -> tuple[float, float]:
         """Settable exposure (us): the sensor minimum to the longest frame time."""
@@ -750,101 +706,20 @@ class CinCamUC480:
         self._dll.is_GetFramesPerSecond(self.h_cam, C.byref(fps))
         return float(fps.value)
 
-    # ---------- Snapshot saving ----------
 
-    def snapshot(
-        self,
-        experiment_name: str,
-        comment: str = "",
-        save_preview: bool = False,
-        save_metadata : bool = True,
-        path : str|Path = None,
-        filename : str = None,
-        exposure_time_us: int = None,
-        cropping_params: dict = None,
-        plot_psf_3d: bool = False,
-
-    ) -> tuple[np.ndarray, Path]:
-        """
-        Acquire and save a single snapshot with cached metadata.
-        """
-        timestamp = datetime.now().strftime("%Y_%m_%d-%H_%M_%S")
-
-        if path is None:
-            base_dir = (
-                self.data_root
-                / experiment_name
-                / f"snapshot_{timestamp}"
-            )
-        else:
-            base_dir = Path(path)
-        base_dir.mkdir(parents=True, exist_ok=True)
-
-        if exposure_time_us is not None:
-            self.set_exposure(exposure_time_us)
-            print("set exposure time to given value", exposure_time_us)
-
-        if cropping_params is not None:
-            self.set_aoi(**cropping_params)
-        try:
-            img = self.capture_frame()
-        finally:
-            if cropping_params is not None:
-                self.reset_aoi()
-
-        if exposure_time_us is not None:
-            exposure_us = self._cfg.get("exposure_us")
-            if exposure_us is not None:
-                default_value_us = exposure_us
-            else:
-                default_value_us = self._PARAMETERS["exposure_us"]["default"]
-            self.set_exposure(exposure_us=default_value_us)
-            print("set back exposure time us to default value", default_value_us)
-
-        final_path = base_dir / (
-                                f"data_{timestamp}.npy"
-                                if filename is None else
-                                f"data_{filename}.npy"
-                            )
-        np.save(final_path, img)
-
-        if save_preview:
-            preview_stem = (
-                f"preview_{timestamp}" if filename is None else f"preview_{filename}"
-            )
-            # Shared PSF preview plots live in the allied_vision package for now
-            from allied_vision.camera_plot_helpers import save_psf_2d, save_psf_3d
-            save_psf_2d(
-                img,
-                base_dir / f"{preview_stem}.png",
-                title=f"{experiment_name}\n{timestamp}",
-                max_value=self.max_value,
-            )
-            if plot_psf_3d:
-                save_psf_3d(
-                    img,
-                    base_dir / f"preview_3d_{filename}_{timestamp}.png" if filename is not None else base_dir / f"preview_3d_{timestamp}.png",
-                    title=f"{experiment_name}\n{timestamp}",
-                    max_value=self.max_value,
-                )
-        if save_metadata :
-            metadata = {
-                **self._camera_metadata,
-                "timestamp": timestamp,
-                "comment": comment,
-            }
-
-            with open(base_dir / (
-                                f"metadata_{timestamp}.json"
-                                if filename is None else
-                                f"metadata_{filename}.json"
-                            )
-                    , "w") as f:
-                json.dump(metadata, f, indent=4)
-
-        print(f"[CinCam uc480] Snapshot saved to {base_dir}")
-
-        return img, base_dir
+def list_cameras(dll_path: str | None = None) -> list[dict]:
+    """
+    CinCams (uc480 / uEye cameras) the driver sees, for a camera picker, without
+    opening any: driver, camera_id (the serial number, which CinCamUC480 opens),
+    model, and status "free" or "in use" (another program has it open).
+    """
+    try:
+        dll, _ = api.load_api(dll_path)
+    except RuntimeError:        # no uc480 DLL, or it sees no camera
+        return []
+    return [dict(driver="uc480", camera_id=c["serial"], model=f"uc480 {c['model']}",
+                 status="in use" if c["in_use"] else "free")
+            for c in api.camera_list(dll)]
 
 
 if __name__ == "__main__":
