@@ -34,8 +34,9 @@ ALVIUM = {
 CAMERAS = ("cincam", "cincam_ueye", "alvium", "zelux")
 
 
-def open_camera(kind: str, data_root, exposure_us: float, gain_db: float):
-    config = {"data_root": data_root, "exposure_us": exposure_us, "gain_db": gain_db}
+def open_camera(kind: str, data_root, exposure_us: float, gain_db: float, camera_id: str | None = None):
+    """camera_id: serial number (Allied Vision: Vimba ID) of the camera to open; None = the first found."""
+    config = {"data_root": data_root, "exposure_us": exposure_us, "gain_db": gain_db, "camera_id": camera_id}
     if kind == "cincam":
         from cinogy_uc480 import CinCamUC480
         return CinCamUC480(config)
@@ -44,7 +45,7 @@ def open_camera(kind: str, data_root, exposure_us: float, gain_db: float):
         return CinCamCMOS1201(config)
     if kind == "alvium":
         from allied_vision import AlviumG1
-        return AlviumG1({**config, **ALVIUM})
+        return AlviumG1({**config, **ALVIUM, "camera_id": camera_id or ALVIUM["camera_id"]})
     if kind == "zelux":
         from thorlabs_zelux import ThorlabsZelux
         return ThorlabsZelux(config)

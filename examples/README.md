@@ -21,6 +21,22 @@ The live viewer is camera-independent: `python examples/live_view.py cincam` (de
 Mako over GigE), or `python examples/live_view.py zelux`. Any camera class with the small live interface (start_live / stop_live /
 grab_latest, exposure, gain, readout region, snapshot) can be plugged in the same way.
 
+## Several cameras: the launcher
+
+`python examples/launcher.py` lists every camera the installed SDKs see (Zelux, uc480 /
+CinCam, Allied Vision over Vimba X) with its serial number and status: *free*, *open here*,
+*in use* (another program or another PC on a shared GigE network has it) or *seen by
+Windows only* (Device Manager lists the USB camera but no SDK reaches it). "Open live view"
+starts the live view for that camera in a process of its own (`CONFIG["viewer"]` in
+`launcher.py`: Objective-testing's `scripts/live_view.py`, with its data folder and PSF-scan
+analysis, or `examples/live_view.py` on a PC without it), so several cameras
+stream at once; their output appears in the launcher's terminal, each line headed by the
+camera's label. Double-click a label to name a camera ("North Zelux"): the names are kept
+in `camera_live_view/camera_labels.json`, shown in the live view's title and saved in the
+snapshot metadata. Each camera keeps its own live-view settings (window, regions, panels),
+and with `exposure_us` / `gain_db` set to `None` it starts with the exposure and gain it
+had when its live view was last closed.
+
 ## CinCam in three steps
 
 1. Install **ThorCam** from Thorlabs (it brings the uc480 driver). In Device Manager the
