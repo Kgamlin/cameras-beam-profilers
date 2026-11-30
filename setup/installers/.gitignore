@@ -1,0 +1,4 @@
+# Vendor installers go here (not committed). See ../install_drivers.ps1
+*
+!README.txt
+!.gitignore
