@@ -24,7 +24,7 @@ One example script per camera, and the live viewer, are in [examples/](examples/
 1. Install **ThorCam** from Thorlabs (brings the uc480 driver).
 2. Clone and install:
    ```bash
-   git clone git@github.com:UCBoulder/cameras-beam-profilers.git
+   git clone git@github.com:Kgamlin/cameras-beam-profilers.git
    cd cameras-beam-profilers
    pip install -r requirements.txt
    ```
@@ -164,7 +164,7 @@ to open while it is running. This is the single most common failure in practice.
 As a standalone checkout:
 
 ```bash
-git clone git@github.com:UCBoulder/cameras-beam-profilers.git
+git clone git@github.com:Kgamlin/cameras-beam-profilers.git
 cd cameras-beam-profilers
 pip install -r requirements.txt     # = pip install -e ".[live]": all cameras + the live viewer
 ```
@@ -252,7 +252,7 @@ of an experiment you ran last month.
 From the root of the consuming repo:
 
 ```bash
-git submodule add git@github.com:UCBoulder/cameras-beam-profilers.git external/cameras_beam_profilers
+git submodule add git@github.com:Kgamlin/cameras-beam-profilers.git external/cameras_beam_profilers
 git commit -m "Add cameras-beam-profilers submodule"
 ```
 
@@ -277,7 +277,7 @@ A plain `git clone` leaves submodule directories **empty** — this surprises ev
 at least once. Either clone recursively:
 
 ```bash
-git clone --recurse-submodules git@github.com:UCBoulder/<project>.git
+git clone --recurse-submodules git@github.com:<owner>/<project>.git
 ```
 
 or fix up an existing clone:
