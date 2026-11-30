@@ -6,9 +6,11 @@ Connect the meter, choose x or y, start, and move the beam slowly across the
 aperture / fibre in front of the meter: every 2D Gaussian fit of the viewer
 adds a point (spot centre, power read during that frame) to the live plot,
 and a Gaussian on an offset is refitted to the points as they come in. Stop
-fits once more, saves the scan (only then) and remembers the maximum of that
-axis; once both axes have one, the viewer asks whether to mark (x0, y0) as a
-reference point. While scanning, "Reset data" drops the points taken so far,
+fits once more and remembers the maximum of that axis; once both axes have
+one, the viewer asks whether to mark (x0, y0) as a reference point. Nothing is
+saved unless "Save" is pressed: it saves the last stopped scan of each axis
+not saved yet, with the camera settings of when it was taken (a new scan of an
+axis replaces its unsaved one). While scanning, "Reset data" drops the points taken so far,
 "Reset fit" forgets the fit of the axis on the plot (the next one starts from
 fresh start values) and its remembered maximum.
 
@@ -42,12 +44,13 @@ class PowerScanPanel(QtWidgets.QGroupBox):
         self._shown, self._shown_axis = [], "x"   # samples on the plot (running or last scan) and their axis
         self._fit, self._fit_time = None, 0.0     # Gaussian of the points on the plot
         self.peaks = {}             # axis -> maximum of the last finished scan along it (s0, s0_err, folder, ...)
+        self._unsaved = {}          # axis -> its last stopped scan not saved yet (samples, fit, camera settings)
         store = QtCore.QSettings(*viewer._settings)
 
         help_text = QtWidgets.QLabel(
             "Where on the camera is the power behind an aperture / fibre highest? Connect the power meter, choose "
             "x or y, start, and move the beam slowly across: every Gaussian fit of the spot adds a point (centre, "
-            "power during that frame). Stop fits P = A exp(−2 (x − x0)²/w²) + B and saves "
+            "power during that frame). Stop fits P = A exp(−2 (x − x0)²/w²) + B; Save (only if you want) writes "
             "&lt;folder&gt;/&lt;name&gt;_&lt;axis&gt;_&lt;time&gt;/ (scan.json, power_scan.csv, plot). After an x and "
             "a y scan, (x0, y0) can be marked as a reference point.")
         help_text.setWordWrap(True)
@@ -114,8 +117,14 @@ class PowerScanPanel(QtWidgets.QGroupBox):
 
         self.btn_start = QtWidgets.QPushButton("Start x scan")
         self.btn_start.clicked.connect(lambda: self.start())
-        self.btn_stop = QtWidgets.QPushButton("Stop, fit and save")
+        self.btn_stop = QtWidgets.QPushButton("Stop and fit")
         self.btn_stop.clicked.connect(lambda: self.stop())
+        self.btn_save = QtWidgets.QPushButton("Save")
+        self.btn_save.setToolTip("Save the last stopped scan of each axis not saved yet, each in its own folder")
+        self.btn_save.clicked.connect(lambda: self.save())
+        stop_save = QtWidgets.QHBoxLayout()
+        stop_save.addWidget(self.btn_stop, 2)
+        stop_save.addWidget(self.btn_save, 1)
         self.btn_reset_data = QtWidgets.QPushButton("Reset data")
         self.btn_reset_data.setToolTip("Drop the points taken so far (the scan keeps running)")
         self.btn_reset_data.clicked.connect(lambda: self.reset_data())
@@ -161,7 +170,7 @@ class PowerScanPanel(QtWidgets.QGroupBox):
         layout.addWidget(help_text)
         layout.addLayout(form)
         layout.addWidget(self.btn_start)
-        layout.addWidget(self.btn_stop)
+        layout.addLayout(stop_save)
         layout.addLayout(resets)
         layout.addWidget(self.plot)
         layout.addWidget(self.status)
@@ -320,45 +329,59 @@ class PowerScanPanel(QtWidgets.QGroupBox):
         self._fit = (fit_gaussian_offset(s, p, start=self._fit) if self._fit else None) or fit_gaussian_offset(s, p)
 
     def stop(self):
-        """Fit, save, remember the maximum, offer the reference point once x and y have one."""
+        """Fit, remember the maximum and keep the scan for Save; offer the reference point once x and y have one."""
         run = self._run
         if run is None:
             return
         run["paused"] = True
         axis, samples = run["axis"], run["samples"]
+        self._run = None
         if not samples:
-            self._run = None
             self._buttons()
-            self._say("Stopped: no points recorded, nothing saved.")
+            self._say("Stopped: no points recorded.")
             return
         self._refit()
         v = self.viewer
-        try:
-            folder = save_power_scan(self.folder.text(), self.name.text().strip() or "power scan", axis, samples,
-                                     self._fit, camera=v.cam, meter_info=self._meter_info(),
-                                     exposure_us=v.cam.exposure_us, gain_db=v.cam.gain_db, aoi=dict(v._aoi),
-                                     fit_window=v.fit_window.currentText(),
-                                     spot_in_analysis_region=v.fit_in_region.isChecked(),
-                                     analysis_region=v._region())
-        except Exception as err:            # the points stay: another folder, then Stop again
-            QtWidgets.QMessageBox.critical(self, "Power-meter scan", f"Not saved ({type(err).__name__}: {err}). "
-                                           "The points are kept: choose another folder and press Stop again.")
-            self._buttons()
-            return
-        self._run = None
+        # what Save writes later: the scan and the camera settings it was taken with (not those of save time)
+        self._unsaved[axis] = dict(samples=list(samples), fit=self._fit, meter_info=self._meter_info(),
+                                   exposure_us=v.cam.exposure_us, gain_db=v.cam.gain_db, aoi=dict(v._aoi),
+                                   fit_window=v.fit_window.currentText(),
+                                   spot_in_analysis_region=v.fit_in_region.isChecked(), analysis_region=v._region())
         other = "y" if axis == "x" else "x"
         if self._fit:
-            self.peaks[axis] = dict(self._fit, folder=str(folder),
-                                    other=float(np.mean([r[f"{other}_px"] for r in samples])))
+            self.peaks[axis] = dict(self._fit, folder=None, other=float(np.mean([r[f"{other}_px"] for r in samples])))
         self._redraw()
         if other not in self.peaks:                                     # the other axis next
             (self.axis_y if other == "y" else self.axis_x).setChecked(True)
         self._buttons()
-        self._say(f"Saved {len(samples)} points to {folder}"
+        self._say(f"Stopped: {len(samples)} points, not saved (Save to keep them)."
                   + ("" if self._fit else "<br><span style='color: #c00000'>The Gaussian fit failed: no maximum "
                                          "remembered for this axis.</span>"))
         if self._fit and "x" in self.peaks and "y" in self.peaks:
             self.offer_mark()
+
+    def save(self):
+        """Save the stopped scans not saved yet (x, then y), each in its own folder."""
+        saved = []
+        for axis in sorted(self._unsaved):
+            scan = self._unsaved[axis]
+            info = {k: v for k, v in scan.items() if k not in ("samples", "fit", "meter_info")}
+            try:
+                folder = save_power_scan(self.folder.text(), self.name.text().strip() or "power scan", axis,
+                                         scan["samples"], scan["fit"], camera=self.viewer.cam,
+                                         meter_info=scan["meter_info"], **info)
+            except Exception as err:        # the scan stays unsaved: another folder, then Save again
+                QtWidgets.QMessageBox.critical(self, "Power-meter scan", f"The {axis} scan was not saved "
+                                               f"({type(err).__name__}: {err}). It is kept: choose another folder "
+                                               "and press Save again.")
+                break
+            del self._unsaved[axis]
+            if axis in self.peaks and self.peaks[axis].get("folder") is None:
+                self.peaks[axis]["folder"] = str(folder)
+            saved.append(f"{axis} scan ({len(scan['samples'])} points) to {folder}")
+        self._buttons()
+        if saved:
+            self._say("Saved " + "<br>Saved ".join(saved))
 
     def reset_data(self):
         """Drop the points (of the running scan, or the last one on the plot) and their fit."""
@@ -366,6 +389,7 @@ class PowerScanPanel(QtWidgets.QGroupBox):
             self._run["samples"].clear()
         else:
             self._shown = []
+            self._unsaved.pop(self._shown_axis, None)     # nothing left to save of it
         self._fit = None
         self._redraw()
         self._buttons()
@@ -424,7 +448,8 @@ class PowerScanPanel(QtWidgets.QGroupBox):
         lines = [text] if text else []
         if self._run is not None:
             lines.append(f"Recording the <b>{self._run['axis']} scan</b>: {len(self._run['samples'])} points. "
-                         f"Move the beam slowly across; stop to fit and save.")
+                         f"Move the beam slowly across; stop to fit."
+                         + (" Its unsaved previous scan is replaced." if self._run["axis"] in self._unsaved else ""))
         fit = self._fit
         if fit and self._shown:
             lines.append(f"Fit: maximum at {self._shown_axis} = <b>{fit['s0']:.2f}</b> ± {fit['s0_err']:.2f} px, "
@@ -433,8 +458,9 @@ class PowerScanPanel(QtWidgets.QGroupBox):
                                                      "scan further)</span>"))
         for axis in ("x", "y"):
             if axis in self.peaks:
+                folder = self.peaks[axis].get("folder")
                 lines.append(f"Remembered {axis} maximum: <b>{self.peaks[axis]['s0']:.2f}</b> ± "
-                             f"{self.peaks[axis]['s0_err']:.2f} px ({Path(self.peaks[axis]['folder']).name})")
+                             f"{self.peaks[axis]['s0_err']:.2f} px ({Path(folder).name if folder else 'not saved'})")
         self.status.setText("<br>".join(lines))
 
     def _buttons(self):
@@ -446,6 +472,10 @@ class PowerScanPanel(QtWidgets.QGroupBox):
         self.btn_start.setText(f"Start {self.axis} scan")
         self.btn_start.setEnabled(connected and not running)
         self.btn_stop.setEnabled(running)
+        unsaved = sorted(self._unsaved)
+        self.btn_save.setText("Save " + " and ".join(unsaved) + " scan" + ("s" if len(unsaved) > 1 else "")
+                              if unsaved else "Save")
+        self.btn_save.setEnabled(bool(unsaved))
         for w in (self.axis_x, self.axis_y, self.name, self.folder, self._browse_btn):
             w.setEnabled(not running)
         self.btn_reset_data.setEnabled(bool(self._shown) or running)

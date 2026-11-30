@@ -1,6 +1,6 @@
 """
 Live viewer for cameras with a live mode (cinogy_uc480.CinCamUC480): image on
-a logarithmic beam-profiler colour scale, exposure / gain controls, zoom,
+a logarithmic turbo colour scale, exposure / gain controls, zoom,
 camera readout region, background subtraction and a snapshot button.
 Needs pyqtgraph and PySide6 (pip install -e ".[live]").
 

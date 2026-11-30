@@ -255,7 +255,8 @@ class StabilityPanel(QtWidgets.QGroupBox):
         t, x, y = self._data[:n].T
         scan.meta.update(n_samples=n)
         if ref:
-            scan.meta.update(plot_reference_point=dict(name=ref["name"], x_px=ref["x"], y_px=ref["y"]))
+            scan.meta.update(plot_reference_point=dict(label=f"M{ref.get('id', '?')}", name=ref["name"],
+                                                       x_px=ref["x"], y_px=ref["y"]))
         if n:
             scan.meta.update(duration_s=round(float(t[-1]), 3), summary_px={
                 key: dict(mean=float(v.mean()), sd=float(v.std(ddof=1)) if n > 1 else 0.0, range=float(np.ptp(v)),
@@ -285,14 +286,14 @@ class StabilityPanel(QtWidgets.QGroupBox):
     def set_references(self, refs: list[dict]):
         """The viewer's reference points (dicts with name, x, y in sensor px) for "Plot relative to"; the chosen
         one stays chosen while its name exists. Called again when the fit menu's units or origin change."""
-        current = self.relative.currentText()
+        current = self.relative.currentData()          # name of the chosen point (None: nothing)
         self._refs = [dict(r) for r in refs]
         self.relative.blockSignals(True)
         self.relative.clear()
         self.relative.addItem("nothing: pixel values")
         for r in self._refs:
-            self.relative.addItem(r["name"])
-        self.relative.setCurrentIndex(max(self.relative.findText(current), 0))
+            self.relative.addItem(f"M{r['id']}  {r['name']}" if r.get("id") else r["name"], r["name"])
+        self.relative.setCurrentIndex(max(self.relative.findData(current), 0) if current else 0)
         self.relative.blockSignals(False)
         self._redraw()
 

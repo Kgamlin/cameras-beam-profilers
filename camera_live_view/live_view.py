@@ -48,14 +48,23 @@ runs the chosen analysis (scan_analysis.ANALYSES) when the scan is finished.
 The power-meter scan (power_scan_panel.py) logs the live fit centre against
 the power behind an aperture while the beam is moved across it, along x or
 y, fits a Gaussian on an offset to each and offers (x0, y0) of maximum power
-as a reference point. Any power meter with power_w() and close() works
+as a reference point; a scan is saved only with its Save button. Any power meter with power_w() and close() works
 (power_scan.py); the panel connects Thorlabs meters itself
 (thorlabs_power_meter), or pass one: run_live_view(cam, ..., power_meter=pm).
 The stability log (stability_panel.py) averages the fit centre over a chosen
 interval and logs and plots it against time, to see how a spot drifts.
 
 Every section of both docks folds to its title (click it); which are open is
-remembered between runs.
+remembered between runs, per camera, like the window layout, the regions and
+the panels' fields, so live views of several cameras at once (the launcher,
+launcher.py, runs each in its own process) keep their own. The camera's label
+(camera_labels.py) and serial number are in the window title, at the right end
+of the toolbar (in any screenshot of the image) and in the snapshot metadata.
+
+Reference points (markers) are numbered M1, M2, ... for good; "Show beam −
+marker" adds a row under the image with the fit centre minus a chosen marker.
+Every marker added, moved or removed is logged, with how it was placed, in
+<data root>/marker_history/<camera>.json (marker_history.py; "History…").
 
 The highest count in the analysis region is written above it in white with
 a black outline (magenta when the raw frame saturates there), readable on
@@ -66,12 +75,17 @@ controls in a dock on the left, image in the middle. Mouse wheel zooms,
 left- or right-drag pans; the yellow rectangle is the camera's readout region
 (drag its outline to move it, its handles to resize it, then "Apply to
 camera"). The wheel over the settings scrolls them, also over a spin box or
-menu, which takes the wheel only once clicked into.
+menu, which takes the wheel only once clicked into. "Hide panels" (Ctrl+H)
+hides the whole left column; dragged narrower than its contents, the column
+scrolls sideways.
 """
 
 import json
 import math
+import os
 import re
+import sys
+import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -82,18 +96,23 @@ import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
+from .camera_labels import camera_ident, label_of
 from .gaussian_fit import fit_gaussian_2d
 from .fit_cuts import OPTICS_FIELDS, FitCutsWindow
+from .marker_history import MarkerHistory
 from .dead_pixels import all_bad_pixels, find_dead_pixels, load_dead_pixels, repair, save_dead_pixels
 from .position_scan import POSITION_DECIMALS, PositionScan, format_position, latest_scan
 from .power_scan_panel import PowerScanPanel
 from .scan_analysis import ANALYSES, PSF_POSITION_ANALYSES
 from .stability_panel import StabilityPanel
 
-# Beam-profiler colour scale, the same as PSFPlotter.BEAM_CMAP: dark blue ->
-# blue -> cyan -> green -> yellow -> red, white only at saturation
-_BASE_STOPS = [0.0, 0.15, 0.35, 0.5, 0.65, 0.85, 1.0]
-_BASE_COLOURS = [(0, 0, 77), (0, 0, 255), (0, 255, 255), (0, 255, 0), (255, 255, 0), (255, 0, 0), (255, 255, 255)]
+# Turbo colour scale (matplotlib's "turbo", an improved "jet"): dark violet -> blue -> cyan -> green ->
+# yellow -> orange -> dark red at the top. It has no white (the reference points M1, M2, ... and the
+# fit ellipse) and no magenta (the SATURATED warning), so those stand out on every part of the image.
+_BASE_STOPS = list(np.linspace(0.0, 1.0, 17))
+_BASE_COLOURS = [(48, 18, 59), (64, 64, 162), (70, 107, 227), (66, 148, 255), (40, 188, 235), (24, 221, 194),
+                 (50, 242, 152), (109, 254, 98), (164, 252, 60), (205, 236, 52), (238, 207, 58), (253, 172, 52),
+                 (251, 126, 33), (235, 80, 14), (208, 47, 5), (169, 22, 1), (122, 4, 3)]
 
 
 class OutlinedText(pg.TextItem):
@@ -234,6 +253,49 @@ class _PositionSpin(QtWidgets.QDoubleSpinBox):
         return f"{whole}{loc.decimalPoint()}{decimals.rstrip('0').ljust(3, '0')}" if point else text
 
 
+# Units an exposure is shown in: (unit, µs per unit, shown from this many µs on)
+_EXPOSURE_UNITS = (("s", 1e6, 1e6), ("ms", 1e3, 100.0), ("µs", 1.0, 0.0))
+
+
+def format_exposure(us: float, locale: QtCore.QLocale | None = None) -> str:
+    """An exposure in the unit that reads best: µs below 100 µs, ms from 100 µs, s from 1 s (5 significant digits)."""
+    us = float(f"{float(us):.5g}")              # rounded first: 999.9999 ms is shown as 1 s, not as 1000 ms
+    unit, per = next(((u, f) for u, f, start in _EXPOSURE_UNITS if us >= start), ("µs", 1.0))
+    loc = QtCore.QLocale(locale or QtCore.QLocale())
+    loc.setNumberOptions(QtCore.QLocale.NumberOption.OmitGroupSeparator)   # never "1,000", which reads as 1
+    return f"{loc.toString(us / per, 'g', 5)} {unit}"
+
+
+class _ExposureSpin(QtWidgets.QDoubleSpinBox):
+    """An exposure: the value in µs, shown as format_exposure() does (85 µs, 3.009 ms, 1.5 s). A typed value may
+    carry a unit (µs or us, ms, s); a bare number is in the unit shown."""
+
+    _TYPED = re.compile(r"\s*(\d*[.,]?\d*)\s*(µs|μs|us|ms|s|µ|μ|u|m)?\s*", re.IGNORECASE)   # with half-typed units
+
+    def textFromValue(self, value: float) -> str:
+        return format_exposure(value, self.locale())
+
+    def _typed_us(self, text: str) -> float | None:
+        """The typed exposure in µs; None while it is not one yet (no digit, unit half typed)."""
+        m = self._TYPED.fullmatch(text)
+        if m is None or not any(c.isdigit() for c in m.group(1)):
+            return None
+        unit = (m.group(2) or format_exposure(self.value()).split()[-1]).lower()
+        per = {"s": 1e6, "ms": 1e3, "µs": 1.0, "μs": 1.0, "us": 1.0}.get(unit)
+        return None if per is None else float(m.group(1).replace(",", ".")) * per
+
+    def valueFromText(self, text: str) -> float:
+        us = self._typed_us(text)
+        return self.value() if us is None else us
+
+    def validate(self, text: str, pos: int):
+        if self._TYPED.fullmatch(text) is None:
+            return QtGui.QValidator.State.Invalid
+        us = self._typed_us(text)
+        ok = us is not None and self.minimum() <= us <= self.maximum()
+        return QtGui.QValidator.State.Acceptable if ok else QtGui.QValidator.State.Intermediate
+
+
 class _ParamControl(QtWidgets.QWidget):
     """
     Spin box + slider for one camera parameter. valueChanged fires when the
@@ -243,10 +305,11 @@ class _ParamControl(QtWidgets.QWidget):
     valueChanged = QtCore.Signal(float)
     _STEPS = 1000
 
-    def __init__(self, lo: float, hi: float, decimals: int, suffix: str, log: bool = False):
+    def __init__(self, lo: float, hi: float, decimals: int, suffix: str, log: bool = False,
+                 spin_class=QtWidgets.QDoubleSpinBox):
         super().__init__()
         self.lo, self.hi, self.log = lo, hi, log
-        self.spin = QtWidgets.QDoubleSpinBox(decimals=decimals, suffix=suffix)
+        self.spin = spin_class(decimals=decimals, suffix=suffix)
         self.spin.setRange(lo, hi)
         self.spin.setKeyboardTracking(False)  # emit on Enter / focus loss, not per keystroke
         self.slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
@@ -360,6 +423,7 @@ class LiveView(QtWidgets.QMainWindow):
 
     POLL_MS = 30       # grab_latest() polling period
     PANEL_MIN_WIDTH = 270   # settings column (px); drag the separator to widen it
+    PANEL_NARROWEST = 120   # the column can be dragged down to this; narrower than its contents, it scrolls sideways
     SCAN_UNITS = {"mm": 1.0, "cm": 10.0, "inch": 25.4, "µm": 1e-3}   # input units of typed positions -> mm
     STATUS_S = 0.5     # status-bar refresh
     STALL_S = 5.0      # live, but no frame for this long (+ 3 exposures): the camera link is lost
@@ -369,14 +433,21 @@ class LiveView(QtWidgets.QMainWindow):
     DEAD_PIXEL_FRAMES = 8   # frames averaged by "Find dead pixels"
 
     def __init__(self, cam, data_root: str | Path, experiment: str = "live view", optics: dict | None = None,
-                 power_meter=None):
+                 power_meter=None, restore: tuple[str, ...] = ()):
         super().__init__()
         self.cam = cam
+        self._settings = self._camera_settings()   # this camera's own store (layout, regions, panels, exposure)
+        self.label = label_of(camera_ident(cam))    # "North Zelux", from the launcher (camera_labels.py)
         self._power_meter = power_meter   # handed to the power-meter scan panel, which closes it
         self.optics = optics or {}  # launcher's imaging system (wavelength_nm, na, magnification, …): cut window
         self.data_root = Path(data_root)
         self.experiment = experiment
-        self.setWindowTitle(f"Live view — {type(cam).__name__}")
+        # "North Zelux · ThorlabsZelux 34041": window title and right end of the toolbar
+        self.camera_name = " · ".join(s for s in (self.label, f"{type(cam).__name__} {camera_ident(cam) or ''}".strip())
+                                      if s)
+        self.setWindowTitle("Live view — " + self.camera_name)
+        self._marker_history = MarkerHistory(self.data_root / "marker_history" / f"{self._camera_key}.json")
+        self._history_window = None
         pg.setConfigOptions(imageAxisOrder="row-major")
 
         self._shape = None          # shape of the frame on screen; changes with the AOI
@@ -389,6 +460,7 @@ class LiveView(QtWidgets.QMainWindow):
         self._bg_slice = None       # part of the background covering the current readout
         self._frames, self._t_status = 0, time.perf_counter()
         self._t_frame, self._next_reconnect = time.perf_counter(), 0.0   # last frame; watchdog retry time
+        self._grab_failed = False   # grab_latest() raised (link lost), reported once
         self._dead = None           # dead pixels and dark spots (dead_pixels.py dict), sensor pixels
         self._dead_path = Path(getattr(cam, "dead_pixel_file", self.data_root / "dead_pixels.json"))
         self._dead_accum = None     # raw frames being averaged for "Find dead pixels"
@@ -404,10 +476,14 @@ class LiveView(QtWidgets.QMainWindow):
         self._build_toolbar()
         self._build_controls()
         self._build_measurements()
+        self._build_panel_toggle()
+        self._build_camera_name()
         self._wheel_filter = _PanelWheel(self)
         for dock in (self.dock, self.measure_dock):   # the wheel scrolls the panels, not the values in them
             for kind in (QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox, QtWidgets.QAbstractSlider):
                 for w in dock.widget().findChildren(kind):
+                    if isinstance(w, QtWidgets.QScrollBar):   # the panel's own scroll bars do the scrolling
+                        continue
                     w.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)   # no focus from the wheel
                     w.installEventFilter(self._wheel_filter)
             for plot in dock.widget().findChildren(pg.PlotWidget):   # e.g. the power scan: auto-scaled, no wheel zoom
@@ -420,6 +496,7 @@ class LiveView(QtWidgets.QMainWindow):
         self.timer = QtCore.QTimer(self)
         self.timer.setInterval(self.POLL_MS)
         self.timer.timeout.connect(self._poll)
+        self._restore_exposure_gain(restore)
         self.act_live.setChecked(True)
 
     # ---------- Widgets ----------
@@ -441,6 +518,57 @@ class LiveView(QtWidgets.QMainWindow):
         bar.addAction(self.act_save)
         self.toolbar = bar
 
+    def _build_panel_toggle(self):
+        """Toolbar button (Ctrl+H) hiding the whole left column, Settings and Measurements, and bringing it back."""
+        self.act_panels = QtGui.QAction("Hide panels", self)
+        self.act_panels.setShortcut(QtGui.QKeySequence("Ctrl+H"))
+        self.act_panels.setToolTip("Hide / show the whole left column, Settings and Measurements (Ctrl+H)")
+        self.act_panels.triggered.connect(lambda: self.toggle_panels())
+        self.toolbar.insertAction(self.act_settings, self.act_panels)
+        self._hidden_docks = []
+        for dock in (self.dock, self.measure_dock):
+            dock.toggleViewAction().toggled.connect(lambda _: self._panel_toggle_text())
+
+    def toggle_panels(self):
+        docks = [d for d in (self.dock, self.measure_dock) if d.toggleViewAction().isChecked()]
+        if docks:                                       # hide the open ones, remember which
+            self._hidden_docks = docks
+            for dock in docks:
+                dock.setVisible(False)
+        else:                                           # bring back those hidden here (both if none)
+            for dock in self._hidden_docks or (self.dock, self.measure_dock):
+                dock.setVisible(True)
+            (self.dock if self.dock.toggleViewAction().isChecked() else self.measure_dock).raise_()
+        self._panel_toggle_text()
+
+    def _panel_toggle_text(self):
+        shown = any(d.toggleViewAction().isChecked() for d in (self.dock, self.measure_dock))
+        self.act_panels.setText("Hide panels" if shown else "Show panels")
+
+    def _build_camera_name(self):
+        """Camera label and serial number at the right end of the toolbar, above the image: in any screenshot."""
+        spacer = QtWidgets.QWidget()
+        spacer.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Preferred)
+        self.toolbar.addWidget(spacer)
+        name = QtWidgets.QLabel(self.camera_name)
+        font = name.font()
+        font.setPointSize(12)
+        font.setBold(True)
+        name.setFont(font)
+        name.setContentsMargins(8, 0, 12, 0)
+        self.toolbar.addWidget(name)
+
+    def _panel_scroll(self, panel: QtWidgets.QWidget) -> QtWidgets.QScrollArea:
+        """A dock's scroll area: scrolls down, and sideways when the column is dragged narrower than the panel."""
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidget(panel)
+        scroll.setWidgetResizable(True)            # the panel follows the column's width, down to its own minimum
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        scroll.setMinimumWidth(self.PANEL_NARROWEST)
+        whole = panel.minimumSizeHint().width() + scroll.verticalScrollBar().sizeHint().width() + 4
+        self._panel_width = max(getattr(self, "_panel_width", 0), self.PANEL_MIN_WIDTH, whole)   # shows it whole
+        return scroll
+
     def _group(self, title: str, *widgets, opened: bool = True) -> _Section:
         """A foldable section titled `title` with the widgets in a box (open the first time if `opened`)."""
         box = QtWidgets.QGroupBox()
@@ -460,7 +588,7 @@ class LiveView(QtWidgets.QMainWindow):
 
     def _build_controls(self):
         lo, hi = self.cam.exposure_range_us()
-        self.exposure = _ParamControl(lo, hi, 1, " µs", log=True)
+        self.exposure = _ParamControl(lo, hi, 1, "", log=True, spin_class=_ExposureSpin)
         self.exposure.setValue(self.cam.exposure_us)
         self.exposure.valueChanged.connect(self._set_exposure)
 
@@ -627,6 +755,19 @@ class LiveView(QtWidgets.QMainWindow):
         remove_ref.clicked.connect(lambda: self.remove_reference())
         remove_all = QtWidgets.QPushButton("Remove all")
         remove_all.clicked.connect(lambda: self.remove_reference(all_points=True))
+        history = QtWidgets.QPushButton("History…")
+        history.setToolTip("Every marker added, moved or removed, by day, with how it was placed and where\n"
+                           f"(kept in {self._marker_history.path})")
+        history.clicked.connect(lambda: self.show_marker_history())
+        # beam − marker: a row under the image with the fit centre minus the chosen marker
+        self.ref_offset_show = QtWidgets.QCheckBox("Show beam − marker under the image")
+        self.ref_offset_show.setToolTip("Fit centre minus the chosen marker (Δx, Δy and distance, in the fit menu's "
+                                        "units), with every fit; y points down, as on the image")
+        self.ref_offset_show.setChecked(store.value("ref_offset_show", "false") in (True, "true"))
+        self.ref_offset_show.toggled.connect(lambda _: self._show_offset())
+        self.ref_offset_to = QtWidgets.QComboBox()
+        self.ref_offset_to.setToolTip("Marker the beam is compared with (also chosen in the row under the image)")
+        self._offset_name = store.value("ref_offset_to", "") or ""   # name of that marker
 
         ref_form = QtWidgets.QFormLayout()
         ref_form.addRow("Name", self.ref_name)
@@ -640,36 +781,41 @@ class LiveView(QtWidgets.QMainWindow):
         row.addWidget(self.ref_list, 1)
         row.addWidget(remove_ref)
         ref_form.addRow(row)
-        ref_form.addRow(remove_all)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(remove_all)
+        row.addWidget(history)
+        ref_form.addRow(row)
+        ref_form.addRow(self.ref_offset_show)
+        ref_form.addRow("Beam −", self.ref_offset_to)
         ref_widget = QtWidgets.QWidget()
         ref_widget.setLayout(ref_form)
 
-        self.log_scale = QtWidgets.QCheckBox("Logarithmic colour scale")
+        # colour scale of the image: a button that says which scale is on; click to switch
+        self.log_scale = QtWidgets.QPushButton("Colour scale: logarithmic")
+        self.log_scale.setCheckable(True)
         self.log_scale.setChecked(True)
+        self.log_scale.setToolTip("Logarithmic shows the faint wings next to the peak; click for linear")
+        self.log_scale.toggled.connect(lambda on: self.log_scale.setText(
+            f"Colour scale: {'logarithmic' if on else 'linear'}"))
         self.log_scale.toggled.connect(self._set_colour_scale)
 
         panel = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(panel)
-        layout.addWidget(self._group("Exposure", self.exposure))
-        layout.addWidget(self._group("Gain", self.gain))
-        layout.addWidget(self._group("Readout region (camera)", roi_widget, apply, full, self.show_roi))
-        layout.addWidget(self._group("Analysis region (orange square, peak search)", region_widget, region_centre,
-                                     self.region_show, self.region_bg))
-        layout.addWidget(self._group("Background", self.bg_label, record, load, self.subtract, self.bg_warning))
+        layout.addWidget(self._group("Exposure and gain", QtWidgets.QLabel("Exposure"), self.exposure,
+                                     QtWidgets.QLabel("Gain"), self.gain, self.log_scale))
+        layout.addWidget(self._group("Background subtraction", self.bg_label, record, load, self.subtract,
+                                     self.bg_warning))
         layout.addWidget(self._group("Gaussian fit", self.fit_on, fit_widget, self.fit_in_region, self.fit_ellipse, cuts,
                                      self.dead_label, find_dead, self.dead_ignore, self.dead_show))
         layout.addWidget(self._group("Reference points", ref_widget))
-        layout.addWidget(self._group("Display", self.log_scale))
+        layout.addWidget(self._group("Analysis region (orange square, peak search)", region_widget, region_centre,
+                                     self.region_show, self.region_bg))
+        layout.addWidget(self._group("Readout region (camera)", roi_widget, apply, full, self.show_roi))
         layout.addStretch(1)
         # The settings live in a dock: scrollable (never taller than the screen), draggable to the
         # other side, and floatable into a window of its own (drag its tab out; alone, drag or double-click
         # its title bar).
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidget(panel)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setMinimumWidth(max(self.PANEL_MIN_WIDTH, panel.minimumSizeHint().width() + 16))  # never clipped
+        scroll = self._panel_scroll(panel)
         self.dock = QtWidgets.QDockWidget("Settings", self)
         self.dock.setObjectName("settings")           # needed to save / restore the layout
         self.dock.setWidget(scroll)
@@ -679,7 +825,7 @@ class LiveView(QtWidgets.QMainWindow):
         self.dock.setAllowedAreas(QtCore.Qt.DockWidgetArea.LeftDockWidgetArea
                                   | QtCore.Qt.DockWidgetArea.RightDockWidgetArea)
         self.addDockWidget(QtCore.Qt.DockWidgetArea.LeftDockWidgetArea, self.dock)
-        self.resizeDocks([self.dock], [self.PANEL_MIN_WIDTH], QtCore.Qt.Orientation.Horizontal)
+        self.resizeDocks([self.dock], [self._panel_width], QtCore.Qt.Orientation.Horizontal)
 
         # toolbar: show / hide the settings, put the layout back
         self.toolbar.addSeparator()
@@ -835,12 +981,7 @@ class LiveView(QtWidgets.QMainWindow):
         layout.addWidget(_Section("Position stability (drift of the spot centre)", self.stability_panel,
                                   self._settings, opened=False))
         layout.addStretch(1)
-        scroll = QtWidgets.QScrollArea()
-        scroll.setWidget(panel)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setMinimumWidth(max(self.PANEL_MIN_WIDTH, panel.minimumSizeHint().width() + 16))  # never clipped
+        scroll = self._panel_scroll(panel)
         self.measure_dock = QtWidgets.QDockWidget("Measurements", self)
         self.measure_dock.setObjectName("measurements")
         self.measure_dock.setWidget(scroll)
@@ -1004,7 +1145,7 @@ class LiveView(QtWidgets.QMainWindow):
         return npy_path.parent / "PNG" / f"{npy_path.stem}.png"
 
     def _settings_text(self) -> str:
-        return f"{self.cam.exposure_us:.0f} µs, {self.cam.gain_db:g} dB"
+        return f"{format_exposure(self.cam.exposure_us)}, {self.cam.gain_db:g} dB"
 
     def _save_png(self, npy_path: Path, frame: np.ndarray, title: str):
         """Draw the raw frame with its colour bar, in the colour scale on screen (log or linear), as
@@ -1058,7 +1199,7 @@ class LiveView(QtWidgets.QMainWindow):
             text = f"max {self._region_peak(self._raw_last, subtract=True):.0f} (bg subtracted)"
         else:
             text = f"max {raw:.0f}"
-        # magenta when the raw frame saturates: a colour the beam-profiler scale does not have
+        # magenta when the raw frame saturates: a colour the turbo scale does not have
         self.region_label.set_outlined(text + ("  SATURATED" if saturated else ""),
                                        fill="#ff40ff" if saturated else "white")
 
@@ -1196,7 +1337,7 @@ class LiveView(QtWidgets.QMainWindow):
         missing = self._pz.missing_backgrounds()
         self._pz_say(f"Background saved: {path.name} (region peak {peak:.0f} counts).{warn}"
                      + (f"<br>Still missing a background for: "
-                        + ", ".join(f"{e:.0f} µs / {g:g} dB" for e, g in missing) if missing else ""))
+                        + ", ".join(f"{format_exposure(e)} / {g:g} dB" for e, g in missing) if missing else ""))
         return True
 
     def pz_finish(self):
@@ -1207,17 +1348,18 @@ class LiveView(QtWidgets.QMainWindow):
             exposure, gain = self._pz.missing_backgrounds()[0]
             box = QtWidgets.QMessageBox(self)
             box.setWindowTitle("Background missing")
-            box.setText(f"No background yet for {exposure:.0f} µs / {gain:g} dB.\n\nBlock the PSF light, wait for "
-                        f"the image to update, then take it. The camera is now at {self.cam.exposure_us:.0f} µs / "
-                        f"{self.cam.gain_db:g} dB.")
+            box.setText(f"No background yet for {format_exposure(exposure)} / {gain:g} dB.\n\nBlock the PSF light, "
+                        f"wait for the image to update, then take it. The camera is now at "
+                        f"{format_exposure(self.cam.exposure_us)} / {self.cam.gain_db:g} dB.")
             take = box.addButton("Take background now", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
             skip = box.addButton("Finish without", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
             box.addButton("Back to the experiment", QtWidgets.QMessageBox.ButtonRole.RejectRole)
             box.exec()
             if box.clickedButton() is take:
                 if not (np.isclose(self.cam.exposure_us, exposure, rtol=1e-3) and np.isclose(self.cam.gain_db, gain)):
-                    QtWidgets.QMessageBox.information(self, "Background", f"Set the camera to {exposure:.0f} µs and "
-                                                      f"{gain:g} dB first, then finish again.")
+                    QtWidgets.QMessageBox.information(self, "Background", f"Set the camera to "
+                                                      f"{format_exposure(exposure)} and {gain:g} dB first, then "
+                                                      f"finish again.")
                     return
                 self.pz_background()
             elif box.clickedButton() is skip:
@@ -1288,6 +1430,26 @@ class LiveView(QtWidgets.QMainWindow):
             column.addWidget(label)
         self.fit_values.setVisible(self.fit_on.isChecked())   # the fit rows only while the fit is on
         self.fit_notes.setVisible(self.fit_on.isChecked())
+        # beam − marker row (Settings → Reference points): its own marker menu, kept in step with the one there
+        self.offset_row = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(self.offset_row)
+        row.setContentsMargins(8, 0, 8, 2)
+        row.addWidget(QtWidgets.QLabel("beam −"))
+        self.ref_offset_menu = QtWidgets.QComboBox()
+        self.ref_offset_menu.setToolTip(self.ref_offset_to.toolTip())
+        row.addWidget(self.ref_offset_menu)
+        self.offset_values = QtWidgets.QLabel()
+        self.offset_values.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        self.offset_values.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
+        row.addWidget(self.offset_values, 1)
+        for w in self.offset_row.findChildren(QtWidgets.QWidget):
+            font = w.font()
+            font.setPointSize(10)
+            w.setFont(font)
+        for menu in (self.ref_offset_to, self.ref_offset_menu):
+            menu.currentIndexChanged.connect(lambda _, m=menu: self._offset_marker_chosen(m))
+        column.addWidget(self.offset_row)
+        self.offset_row.setVisible(False)
         self.setCentralWidget(centre)
         self.plot = self.view.addPlot(viewBox=_PanViewBox())
         self.plot.setAspectLocked(True)
@@ -1363,6 +1525,15 @@ class LiveView(QtWidgets.QMainWindow):
         self._camera_call(self.cam.set_gain, gain_db)
         self.gain.setValue(self.cam.gain_db)
         self._check_background_settings()
+
+    def _restore_exposure_gain(self, names):
+        """Set those of "exposure_us", "gain_db" in `names` to what this camera had when its live view was last
+        closed (nothing the first time: the camera keeps its opening values)."""
+        store = QtCore.QSettings(*self._settings)
+        for name, setter in (("exposure_us", self._set_exposure), ("gain_db", self._set_gain)):
+            value = store.value(name, None)
+            if name in names and value is not None:
+                setter(float(value))
 
     def _apply_roi(self):
         x, y, w, h = (spin.value() for spin in self.roi_spins)
@@ -1447,8 +1618,8 @@ class LiveView(QtWidgets.QMainWindow):
             else:
                 exposure, gain = self._background_settings
                 if abs(self.cam.exposure_us - exposure) > 0.5 or abs(self.cam.gain_db - gain) > 0.05:
-                    text = (f"Background taken at {exposure:.0f} µs, {gain:.1f} dB; camera now at "
-                            f"{self.cam.exposure_us:.0f} µs, {self.cam.gain_db:.1f} dB. "
+                    text = (f"Background taken at {format_exposure(exposure)}, {gain:.1f} dB; camera now at "
+                            f"{format_exposure(self.cam.exposure_us)}, {self.cam.gain_db:.1f} dB. "
                             "Subtraction is misleading: record a new background.")
         self.bg_warning.setText(text)
         self.bg_warning.setVisible(bool(text))
@@ -1512,10 +1683,16 @@ class LiveView(QtWidgets.QMainWindow):
         self.readout.setText(text)
 
     def _poll(self):
-        frame = self.cam.grab_latest()
+        try:
+            frame = self.cam.grab_latest()
+        except Exception as err:      # the driver reports the link lost (Zelux: "Device Disconnected"): no frame,
+            if not self._grab_failed:  # so the stall watchdog reconnects; printed once per outage
+                print(f"[live view] no frame: {str(err).splitlines()[0]}")
+            self._grab_failed, frame = True, None
         if frame is None:
             self._check_stalled()
             return
+        self._grab_failed = False
         self._t_frame = time.perf_counter()
         self._raw_last = frame
         if self._dead_accum is not None:
@@ -1634,6 +1811,7 @@ class LiveView(QtWidgets.QMainWindow):
         on = self.fit_on.isChecked()
         self.fit_values.setVisible(on)
         self.fit_notes.setVisible(on)
+        self._show_offset()
         fit = self._fit if on else None
         scale, unit = self.fit_units.currentData(), "px" if self.fit_units.currentIndex() == 0 else "µm"
         if fit is None or "error" in fit:
@@ -1695,6 +1873,47 @@ class LiveView(QtWidgets.QMainWindow):
         self.fit_notes.setText(text)
         self.fit_notes.setToolTip(text)
 
+    def _show_offset(self):
+        """Row under the image (fit on, box ticked): the fit centre minus the chosen marker, in the fit units."""
+        on = self.fit_on.isChecked() and self.ref_offset_show.isChecked()
+        self.offset_row.setVisible(on)
+        if not on:
+            return
+        scale, unit = self.fit_units.currentData(), "px" if self.fit_units.currentIndex() == 0 else "µm"
+        marker = next((r for r in self._refs if r["name"] == self._offset_name), None)
+        fit = self._fit
+        big = "<span style='font-size: 15pt; font-weight: bold'>{}</span>".format
+        gap = "&nbsp;&nbsp;&nbsp;|&nbsp;&nbsp;&nbsp;"
+        if marker is None:
+            text = "no marker yet: add one in Settings → Reference points"
+        elif fit is None or "error" in fit:
+            text = f"Δx = {big('—')}, Δy = {big('—')} {unit}{gap}distance {big('—')} {unit}"
+        else:
+            dx, dy = (fit["x0"] - marker["x"]) * scale, (fit["y0"] - marker["y"]) * scale
+            text = (f"Δx = {big(f'{dx:+.2f}')}, Δy = {big(f'{dy:+.2f}')} {unit}{gap}"
+                    f"distance {big(f'{np.hypot(dx, dy):.2f}')} {unit}")
+        self.offset_values.setText(text)
+
+    def _fill_offset_menus(self):
+        """Both beam − marker menus list the markers; the chosen one stays chosen while its name exists."""
+        for menu in (self.ref_offset_to, self.ref_offset_menu):
+            menu.blockSignals(True)
+            menu.clear()
+            for r in self._refs:
+                menu.addItem(f"M{r['id']}  {r['name']}", r["name"])
+            menu.setCurrentIndex(max(menu.findData(self._offset_name), 0))
+            menu.blockSignals(False)
+        self._offset_name = self.ref_offset_to.currentData() or self._offset_name
+
+    def _offset_marker_chosen(self, menu: QtWidgets.QComboBox):
+        """A marker was chosen in one of the two menus: the other follows, the row updates."""
+        self._offset_name = menu.currentData() or ""
+        other = self.ref_offset_menu if menu is self.ref_offset_to else self.ref_offset_to
+        other.blockSignals(True)
+        other.setCurrentIndex(max(other.findData(self._offset_name), 0))
+        other.blockSignals(False)
+        self._show_offset()
+
     def _fit_window_changed(self, text: str):
         """Parse the fit-window box: 'full frame', or a half-size in px ('±50 px', '50')."""
         text = text.strip().lower()
@@ -1717,21 +1936,23 @@ class LiveView(QtWidgets.QMainWindow):
 
     # ---------- reference points ----------
 
-    REF_COLOURS = ("#ff00ff", "#00ffff", "#ffa500", "#ffffff", "#7fff00", "#ff69b4", "#1e90ff", "#ffd700")
+    # Reference points are numbered M1, M2, ... (a point keeps its number when others are removed) and drawn in
+    # white, which the turbo scale does not have, each cross and number on a black edge: they stand out on every
+    # colour of the image. Cycled per number; greys (e.g. "#c8c8c8") would tell them apart but read less well.
+    REF_COLOURS = ("#ffffff",)
 
     @property
     def _camera_key(self) -> str:
         """Identifies the camera, so each camera keeps its own reference points."""
-        ident = getattr(self.cam, "serial", None) or getattr(self.cam, "camera_id", None) or "default"
-        return f"{type(self.cam).__name__}_{ident}"
+        return f"{type(self.cam).__name__}_{camera_ident(self.cam) or 'default'}"
 
     def _load_references(self) -> list[dict]:
         """Reference points of this camera from the settings; the old single marker becomes the first one."""
         store = QtCore.QSettings(*self._settings)
         key = f"reference_points/{self._camera_key}"
         try:
-            refs = [dict(name=str(r["name"]), x=float(r["x"]), y=float(r["y"]), note=str(r.get("note", "")))
-                    for r in json.loads(store.value(key, "[]") or "[]")]
+            refs = [dict(name=str(r["name"]), x=float(r["x"]), y=float(r["y"]), note=str(r.get("note", "")),
+                         id=int(r.get("id") or 0)) for r in json.loads(store.value(key, "[]") or "[]")]
         except (ValueError, TypeError, KeyError, RuntimeError):
             refs = []
         if store.contains("mark"):                    # marker saved by an earlier version of the viewer
@@ -1745,6 +1966,9 @@ class LiveView(QtWidgets.QMainWindow):
             for k in ("mark", "mark_name", "mark_note"):
                 store.remove(k)
             store.setValue(key, json.dumps(refs))
+        for r in refs:                                 # points saved before the numbering: the next free numbers
+            if not r.get("id"):
+                r["id"] = max(p.get("id", 0) for p in refs) + 1
         return refs
 
     def _save_references(self):
@@ -1778,13 +2002,18 @@ class LiveView(QtWidgets.QMainWindow):
         self.add_reference_point(name, x0, y0, note)
 
     def add_reference_point(self, name: str, x0: float, y0: float, note: str = ""):
-        """Save the point (sensor pixels) under `name`, moving an existing point of that name, and show it."""
-        point = dict(name=name, x=float(x0), y=float(y0), note=note)
+        """Save the point (sensor pixels) under `name`, moving an existing point of that name, and show it.
+        note: how it was placed ("" = at the current fit, "mean of N fits", "typed", "power-meter maxima")."""
         names = [r["name"] for r in self._refs]
-        if name in names:
-            self._refs[names.index(name)] = point      # same name: move that point
-        else:
-            self._refs.append(point)
+        how = note or "current fit"
+        if name in names:                              # same name: move that point, it keeps its number
+            i = names.index(name)
+            previous, self._refs[i] = self._refs[i], dict(self._refs[i], x=float(x0), y=float(y0), note=note)
+            self._log_marker("moved", self._refs[i], how, previous)
+        else:                                          # a new point: the next number
+            self._refs.append(dict(name=name, x=float(x0), y=float(y0), note=note,
+                                   id=max((r["id"] for r in self._refs), default=0) + 1))
+            self._log_marker("added", self._refs[-1], how)
         self._save_references()
         self._show_references(select=name)
 
@@ -1794,11 +2023,58 @@ class LiveView(QtWidgets.QMainWindow):
                     self, "Reference points", f"Remove all {len(self._refs)} reference points?") \
                     != QtWidgets.QMessageBox.StandardButton.Yes:
                 return
+            for r in self._refs:
+                self._log_marker("removed", r, "remove all")
             self._refs = []
         elif 0 <= self.ref_list.currentIndex() < len(self._refs):
-            del self._refs[self.ref_list.currentIndex()]
+            self._log_marker("removed", self._refs.pop(self.ref_list.currentIndex()))
         self._save_references()
         self._show_references()
+
+    def _log_marker(self, action: str, point: dict, how: str = "", previous: dict | None = None):
+        """One line of the marker history (marker_history.py); a failed write is reported, never fatal."""
+        try:
+            self._marker_history.add(action, point, how, previous)
+        except OSError as err:
+            self.statusBar().showMessage(f"Marker history not written ({err})", 10000)
+
+    def _where(self, x_px: float, y_px: float) -> str:
+        """A sensor position in the fit menu's units and origin, as in the legend."""
+        scale, unit = self.fit_units.currentData(), "px" if self.fit_units.currentIndex() == 0 else "µm"
+        x, y = self._in_fit_frame(x_px, y_px)
+        return f"x = {x * scale:.2f}, y = {y * scale:.2f} {unit}"
+
+    def show_marker_history(self):
+        """Small window with the marker history by day, oldest first (updated while open)."""
+        if self._history_window is None:
+            window = QtWidgets.QDialog(self)
+            window.setWindowTitle(f"Marker history — {self.camera_name}")
+            window.setWindowFlag(QtCore.Qt.WindowType.Tool)
+            text = QtWidgets.QTextBrowser()
+            text.setOpenLinks(False)
+            note = QtWidgets.QLabel()
+            note.setStyleSheet("color: gray")
+            note.setWordWrap(True)
+            note.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+            layout = QtWidgets.QVBoxLayout(window)
+            layout.addWidget(text)
+            layout.addWidget(note)
+            window.resize(620, 420)
+            window.text, window.note = text, note
+            self._history_window = window
+        self._refresh_marker_history()
+        self._history_window.show()
+        self._history_window.raise_()
+
+    def _refresh_marker_history(self):
+        window = self._history_window
+        if window is None:
+            return
+        origin = "top-left pixel" if self.fit_origin.currentIndex() == 0 else "camera centre"
+        window.text.setHtml(self._marker_history.html(self._where))
+        window.text.verticalScrollBar().setValue(window.text.verticalScrollBar().maximum())   # newest at the bottom
+        window.note.setText(f"Positions in the fit menu's units, (0, 0) at the {origin}. "
+                            f"File: {self._marker_history.path}")
 
     def _reference_selected(self, index: int):
         """Copy the selected point into the name and x, y fields (to edit and re-add it)."""
@@ -1819,24 +2095,34 @@ class LiveView(QtWidgets.QMainWindow):
             self.legend.removeItem(item)
             self.plot.removeItem(item)
         self._ref_items = []
-        current = select or self.ref_list.currentText()
+        current = select or self.ref_list.currentData()      # name of the point selected in the drop-down
         self.ref_list.blockSignals(True)
         self.ref_list.clear()
-        for i, r in enumerate(self._refs):
-            colour = self.REF_COLOURS[i % len(self.REF_COLOURS)]
-            item = pg.ScatterPlotItem([r["x"] + 0.5], [r["y"] + 0.5],   # pixel i spans [i, i + 1)
-                                      symbol="+", size=26, pen=pg.mkPen(colour, width=2.5), brush=None, pxMode=True)
-            item.setZValue(13)
-            self.plot.addItem(item)
+        for r in self._refs:
+            label, colour = f"M{r['id']}", self.REF_COLOURS[(r["id"] - 1) % len(self.REF_COLOURS)]
+            at = ([r["x"] + 0.5], [r["y"] + 0.5])            # pixel i spans [i, i + 1)
+            edge = pg.ScatterPlotItem(*at, symbol="+", size=28, pen=pg.mkPen("k", width=6), brush=None, pxMode=True)
+            cross = pg.ScatterPlotItem(*at, symbol="+", size=26, pen=pg.mkPen(colour, width=2.5), brush=None,
+                                       pxMode=True)
+            number = OutlinedText(anchor=(-0.3, 1.2), size_pt=13, edge_px=3.5)   # above right of the cross
+            number.set_outlined(label, fill=colour)
+            number.setPos(*(a[0] for a in at))
+            for z, item in enumerate((edge, cross, number)):
+                item.setZValue(13 + 0.1 * z)
+                self.plot.addItem(item)
+                self._ref_items.append(item)
             x, y = self._in_fit_frame(r["x"], r["y"])
             note = f" ({r['note']})" if r["note"] else ""
-            self.legend.addItem(item, f"{r['name']}: x = {x * scale:.2f}, y = {y * scale:.2f} {unit}{note}")
-            self._ref_items.append(item)
-            self.ref_list.addItem(r["name"])
-        if current in [r["name"] for r in self._refs]:
-            self.ref_list.setCurrentText(current)
+            self.legend.addItem(cross, f"{label} {r['name']}: x = {x * scale:.2f}, y = {y * scale:.2f} {unit}{note}")
+            self.ref_list.addItem(f"{label}  {r['name']}", r["name"])
+        names = [r["name"] for r in self._refs]
+        if current in names:
+            self.ref_list.setCurrentIndex(names.index(current))
         self.ref_list.blockSignals(False)
         self.stability_panel.set_references(self._refs)   # its "Plot relative to" menu; redrawn in these units
+        self._fill_offset_menus()
+        self._show_offset()
+        self._refresh_marker_history()
 
     # ---------- dead pixels ----------
 
@@ -1945,6 +2231,8 @@ class LiveView(QtWidgets.QMainWindow):
                 file=str(self._background_path), applied_to_data=False,
                 shown_subtracted=self.subtract.isChecked())
             meta["analysis_region"] = self._region()
+            if self.label:
+                meta["camera_label"] = self.label
             meta_path.write_text(json.dumps(meta, indent=4))
         peak = int(img.max())
         warning = "   —   SATURATED, lower the exposure" if peak >= 0.99 * self.cam.max_value else ""
@@ -1952,7 +2240,22 @@ class LiveView(QtWidgets.QMainWindow):
 
     # ---------- window layout ----------
 
-    _settings = ("cameras-beam-profilers", "live_view")
+    _SHARED_SETTINGS = ("cameras-beam-profilers", "live_view")   # the one store of all cameras, before per-camera ones
+
+    def _camera_settings(self) -> tuple[str, str]:
+        """
+        QSettings name of this camera's store (window layout, regions, panel fields, exposure and gain), so live
+        views of several cameras at once keep their own. A new store starts as a copy of the shared one, without
+        the other cameras' optics and reference points.
+        """
+        name = ("cameras-beam-profilers", f"live_view_{self._camera_key}")
+        store = QtCore.QSettings(*name)
+        if not store.allKeys():
+            shared = QtCore.QSettings(*self._SHARED_SETTINGS)
+            for key in shared.allKeys():
+                if not key.startswith(("optics/", "reference_points/")) or key.endswith(self._camera_key):
+                    store.setValue(key, shared.value(key))
+        return name
 
     def show_remembered(self):
         """Show the window as it was closed last time (size, position, settings dock); maximised the first time."""
@@ -1974,7 +2277,7 @@ class LiveView(QtWidgets.QMainWindow):
         self.tabifyDockWidget(self.dock, self.measure_dock)
         self.dock.raise_()
         self._dock_titles()
-        self.resizeDocks([self.dock], [self.PANEL_MIN_WIDTH], QtCore.Qt.Orientation.Horizontal)
+        self.resizeDocks([self.dock], [self._panel_width], QtCore.Qt.Orientation.Horizontal)
         self.showNormal()
         self.showMaximized()
 
@@ -1983,11 +2286,15 @@ class LiveView(QtWidgets.QMainWindow):
         store.setValue("geometry", self.saveGeometry())
         store.setValue("state", self.saveState())
         store.setValue("fit_window", self.fit_window.currentText())
+        store.setValue("exposure_us", self.cam.exposure_us)    # for restore= at the next start
+        store.setValue("gain_db", self.cam.gain_db)
         for key, spin in (("region_x", self.region_x), ("region_y", self.region_y), ("region_size", self.region_size)):
             store.setValue(key, spin.value())
         store.setValue("region_show", self.region_show.isChecked())
         store.setValue("region_bg", self.region_bg.isChecked())
         store.setValue("fit_in_region", self.fit_in_region.isChecked())
+        store.setValue("ref_offset_show", self.ref_offset_show.isChecked())
+        store.setValue("ref_offset_to", self._offset_name)
         self.power_panel.shutdown()          # releases the power meter
         self.stability_panel.shutdown()      # saves a running log
         self.set_live(False)
@@ -1995,17 +2302,46 @@ class LiveView(QtWidgets.QMainWindow):
         super().closeEvent(event)
 
 
+LAUNCHER_ENV = "CAMERA_LAUNCHER"     # set by launcher.py in the environment of the live views it starts
+
+
+class _StdinCloser(QtCore.QObject):
+    close = QtCore.Signal()          # emitted from the stdin thread, received in the GUI thread
+
+
+def _close_on_stdin(window: QtWidgets.QWidget):
+    """
+    Close `window`, as its × does, when the line "close" or the end of stdin
+    arrives: how the launcher closes the live views it started, and closes
+    them cleanly if the launcher itself is gone.
+    """
+    closer = _StdinCloser(window)
+    closer.close.connect(window.close)
+
+    def watch():
+        for line in sys.stdin:
+            if line.strip() == "close":
+                break
+        closer.close.emit()
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def run_live_view(cam, data_root: str | Path, experiment: str = "live view", optics: dict | None = None,
-                  power_meter=None) -> int:
+                  power_meter=None, restore: tuple[str, ...] = ()) -> int:
     """
     Open the viewer on `cam` and block until the window is closed. optics
     (wavelength_nm, na, magnification) sets the first Airy zero in the cut window.
     power_meter: an open meter for the power-meter scan (power_scan.py interface;
     closed by the viewer), or None to connect one from the Measurements dock.
+    restore: any of "exposure_us", "gain_db", to start with the value this camera
+    had when its live view was last closed instead of the one it was opened with.
     """
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-    window = LiveView(cam, data_root, experiment, optics, power_meter)
+    window = LiveView(cam, data_root, experiment, optics, power_meter, restore)
     window.show_remembered()
+    if os.environ.get(LAUNCHER_ENV):
+        _close_on_stdin(window)
     try:
         return app.exec()
     finally:
